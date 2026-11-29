@@ -6,13 +6,10 @@ v4 研究 §3 訓練段搜尋（2023-08-14 ~ 2025-06-30，只讀訓練段）。
 輸出：
   output/v20_train_all.csv       全部變體訓練段統計（規格 §3.3 檔名）
   output/v20_finalist.json       最終候選完整參數＋訓練段算出的常數（規格 §3.3 檔名）
-  output/v20_train_variants.csv  與 v20_train_all.csv 相同內容（派工指定檔名的副本）
-  output/v20_train_final.json    與 v20_finalist.json 相同內容（派工指定檔名的副本）
   output/v20_train_wrc.json      §3.4 White Reality Check（報告用，不作閘門）
 """
 import itertools
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -348,7 +345,6 @@ def main():
                     cfg=E.BASE_CFG, m=B0, dl={}, g={})
     df = pd.DataFrame([flat(base_row)] + [flat(r) for r in rows])
     df.to_csv(OUT / "v20_train_all.csv", index=False)
-    shutil.copyfile(OUT / "v20_train_all.csv", OUT / "v20_train_variants.csv")
 
     # ---- finalist JSON
     def mclean(m):
@@ -375,7 +371,6 @@ def main():
                    conclusion="有唯一最終候選（待 commit 後跑驗證段）")
     txt = json.dumps(fin, ensure_ascii=False, indent=1, default=nanfix)
     (OUT / "v20_finalist.json").write_text(txt)
-    (OUT / "v20_train_final.json").write_text(txt)
 
     # ---- 主控台摘要
     pd.set_option("display.width", 250)
