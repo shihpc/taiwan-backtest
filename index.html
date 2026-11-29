@@ -51,7 +51,7 @@ tbody tr:last-child td{border-bottom:none}
 .loading{color:var(--dim);padding:20px;text-align:center}
 .morebtn{display:block;margin:6px auto 0;background:var(--panel2);color:var(--accent);border:1px solid var(--line);border-radius:8px;padding:5px 14px;font-size:12px}
 /* 窄螢幕（手機）逐日表只留 日期／動作／出場／損益／累積，其餘欄收進桌機寬度才顯示（2026-11-29） */
-@media (max-width:600px){.opt{display:none}td.wrapcell{white-space:normal;min-width:4.5em}}
+@media (max-width:600px){.opt{display:none}td.wrapcell{white-space:normal;min-width:4.5em}#shadow th,#shadow td{padding:6px 6px}}
 .chartcard{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
 .chartcard svg{display:block;width:100%;height:auto}
 footer{color:var(--muted);font-size:11px;text-align:center;padding:14px;border-top:1px solid var(--line);margin-top:20px}
@@ -146,7 +146,7 @@ var MDD_BT = -2044;   // 現代段回測 MDD（點），前推「最大回落」
 var CLEAN_FROM = "2026-09-07";   // 乾淨前推樣本起算日（凍結首日非嚴格事前）；影子帳冊亦自此日起
 var SHADOW_EVAL_N = 60;          // 影子帳冊滿 60 出勤日才做第一次配對評估（SHADOW-SPEC.md）
 var HOW_ZH = {close:"收盤平", stop:"停損", be_stop:"保本停損", time_stop:"時間停損"};
-function howZh(h){ return HOW_ZH[h]||h||"—"; }
+function howZh(h){ return Object.prototype.hasOwnProperty.call(HOW_ZH,h)?HOW_ZH[h]:(h||"—"); }
 // 出勤＝action 不是「空手」且損益可解析（與 walkforward_daily.py 的 n_act 同口徑；空手日 pnl_sim=0.0 不算出手）
 function isTrade(r){ return r.action!=="空手" && r.pnl_sim!=="" && isFinite(+r.pnl_sim); }
 // 累積序列的峰值、最大回落（峰值含起始 0）與目前距峰值；pnl 由 pnl_sim 逐列累加，不依賴 cum_pnl 欄
