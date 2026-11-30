@@ -1,0 +1,140 @@
+{
+ "spec": "docs/v5-research-spec.md",
+ "spec_commit": "8621dbb",
+ "inherits": "docs/v4-research-spec.md",
+ "inherits_commit": "45a9888",
+ "finalist_file_commit": "3b24a3c017def4299a1b02b36d91f0377c42df30",
+ "head_at_run": "3b24a3c017def4299a1b02b36d91f0377c42df30",
+ "period": [
+  "2025-07-01",
+  "2026-08-20"
+ ],
+ "first_eval_day": "2025-07-01",
+ "last_eval_day": "2026-08-20",
+ "fill_model": "gap",
+ "cost_points": 2.0,
+ "candidate": {
+  "id": "F4b_小漲flat",
+  "cfg": {
+   "t1": 0.01,
+   "t2": 0.02,
+   "act": "小漲flat",
+   "vol": null,
+   "trail": null,
+   "be": null,
+   "tstop": null,
+   "entry": null,
+   "filt": null
+  }
+ },
+ "loader_parity_train_days": 455,
+ "cand": {
+  "n": 129,
+  "wr": 0.4806201550387597,
+  "ev_pct": 0.1344868345091192,
+  "ev_pts": 50.651162790697676,
+  "tot_pct": 17.348801651676375,
+  "tot_pts": 6534.0,
+  "mdd": -1672.0,
+  "stop_rate": 0.2713178294573643,
+  "max_loss": -363.0,
+  "n_eval_days": 279,
+  "ev_pct_slip1": 0.1283144026157343,
+  "ev_pct_slip2": 0.12214197072234947,
+  "yearly": {
+   "2025": {
+    "n": 48,
+    "wr": 0.4583333333333333,
+    "ev_pct": 0.09015320009854777,
+    "ev_pts": 22.125,
+    "tot_pct": 4.327353604730293,
+    "tot_pts": 1062.0
+   },
+   "2026": {
+    "n": 81,
+    "wr": 0.49382716049382713,
+    "ev_pct": 0.16075861786353188,
+    "ev_pts": 67.55555555555556,
+    "tot_pct": 13.021448046946082,
+    "tot_pts": 5472.0
+   }
+  }
+ },
+ "base": {
+  "n": 190,
+  "wr": 0.4842105263157895,
+  "ev_pct": 0.1311154123705286,
+  "ev_pts": 47.578947368421055,
+  "tot_pct": 24.911928350400434,
+  "tot_pts": 9040.0,
+  "mdd": -2056.0,
+  "stop_rate": 0.2578947368421053,
+  "max_loss": -363.0,
+  "n_eval_days": 279,
+  "ev_pct_slip1": 0.12472684705606868,
+  "ev_pct_slip2": 0.11833828174160882,
+  "yearly": {
+   "2025": {
+    "n": 83,
+    "wr": 0.4819277108433735,
+    "ev_pct": 0.10183496030387822,
+    "ev_pts": 24.927710843373493,
+    "tot_pct": 8.452301705221892,
+    "tot_pts": 2069.0
+   },
+   "2026": {
+    "n": 107,
+    "wr": 0.48598130841121495,
+    "ev_pct": 0.1538282864035378,
+    "ev_pts": 65.14953271028037,
+    "tot_pct": 16.459626645178545,
+    "tot_pts": 6971.0
+   }
+  }
+ },
+ "delta": {
+  "d_wr": -0.003590371277029769,
+  "d_ev_pct": 0.0033714221385905963,
+  "d_ev_pts": 3.0722154222766207,
+  "d_tot_pct": -7.563126698724059,
+  "d_tot_pts": -2506.0,
+  "d_mdd": 384.0
+ },
+ "criteria": {
+  "V1": {
+   "rule": "WR_cand − WR_base ≥ +2.0 個百分點",
+   "d_wr": -0.003590371277029769,
+   "pass": false
+  },
+  "V2": {
+   "rule": "ΔEV% ≥ +0.014%／筆（滑價 0），且滑價 1 點／邊 ΔEV% > 0",
+   "d_ev_pct_slip0": 0.0033714221385905963,
+   "d_ev_pct_slip1": 0.0035875555596656117,
+   "d_ev_pct_slip2_report": 0.003803688980740655,
+   "pass": false
+  },
+  "V3": {
+   "rule": "MDD_cand ≥ MDD_base（點，含起始權益 0）",
+   "mdd_cand": -1672.0,
+   "mdd_base": -2056.0,
+   "pass": true
+  },
+  "V4": {
+   "rule": "配對 circular block bootstrap（交易日、block=10、B=5000、seed=42）ΔEV% 單尾 90% 下界 > 0",
+   "lower90": -0.03382517573444717,
+   "boot_mean": 0.0035310425849974523,
+   "boot_n_nan": 0,
+   "T_days": 279,
+   "pass": false
+  },
+  "V5": {
+   "rule": "n_val ≥ 60 且 ≥ 0.5 × n_val(BASE)",
+   "n_cand": 129,
+   "n_base": 190,
+   "pass": true
+  }
+ },
+ "all_V1_V5_pass": false,
+ "conclusion": "驗證段未通過＝v5 不採用（不跑歷史段）",
+ "note": "總損益（% 與點數）照列、不入判準（v5 刪除 V6）。"
+}
