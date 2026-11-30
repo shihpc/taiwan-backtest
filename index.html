@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- CSP 比照家族另四站(postmkt 樣式)收斂注入面；本站唯一網路請求是同源 CSV，connect-src 只留 'self'。
      原本的 Cache-Control meta 對現代瀏覽器無效(taiwan-flow-live-v2 2026-09-06 判定)，已移除；
      快取由 fetch(...,{cache:'no-store'})+?t= 時戳處理。 -->
@@ -49,6 +49,9 @@ tbody tr:last-child td{border-bottom:none}
 .up{color:var(--up)}.down{color:var(--down)}.mut{color:var(--muted)}
 .db{background:#4a2430;color:#ff8f8f;border-radius:4px;padding:0 4px}
 .loading{color:var(--dim);padding:20px;text-align:center}
+.morebtn{display:block;margin:6px auto 0;background:var(--panel2);color:var(--accent);border:1px solid var(--line);border-radius:8px;padding:5px 14px;font-size:12px}
+/* 窄螢幕（手機）逐日表只留 日期／動作／出場／損益／累積，其餘欄收進桌機寬度才顯示（2026-11-29） */
+@media (max-width:600px){.opt{display:none}td.wrapcell{white-space:normal;min-width:4.5em}#shadow th,#shadow td{padding:6px 6px}}
 .chartcard{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
 .chartcard svg{display:block;width:100%;height:auto}
 footer{color:var(--muted);font-size:11px;text-align:center;padding:14px;border-top:1px solid var(--line);margin-top:20px}
@@ -58,7 +61,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:14px;border-t
 <header>
   <div class="titlerow">
     <span class="brand">策略回測</span>
-    <span class="subtitle">小台(MTX)日內策略 · Playbook v3 · 每日前推對帳</span>
+    <span class="subtitle">小台(MTX)日內策略 · Playbook v3-SL · 每日前推對帳</span>
     <span class="spacer"></span>
     <a class="hublink" href="https://shihpc.github.io/">← 回 Dashboard Hub</a>
   </div>
@@ -95,7 +98,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:14px;border-t
         </div>
       </div>
     </div>
-    <div class="note">完整分析與可重跑腳本見本 repo README 與 scripts/。</div>
+    <div class="note">完整分析與可重跑腳本見本 repo <a href="https://github.com/shihpc/taiwan-backtest/blob/main/README.md" style="color:var(--accent)">README</a> 與 <a href="https://github.com/shihpc/taiwan-backtest/tree/main/scripts" style="color:var(--accent)">scripts/</a>。</div>
     <div class="card" id="sec-audit" style="font-size:12px">
       <div style="font-weight:700;margin-bottom:4px">2026-09-05 獨立稽核摘要（<a href="https://github.com/shihpc/taiwan-backtest/blob/main/audit/AUDIT-REPORT.md" style="color:var(--accent)">完整報告</a>）</div>
       <div class="disclaim" style="margin-bottom:4px">
@@ -139,7 +142,19 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:14px;border-t
 <script>
 "use strict";
 // ---- 常數 ----
-var MDD_BT = -2044;   // 現代段回測 MDD（點），前推回落低於此值時警示
+var MDD_BT = -2044;   // 現代段回測 MDD（點），前推「最大回落」低於此值時警示（與 walkforward_daily.py 停機警戒同口徑）
+var CLEAN_FROM = "2026-09-07";   // 乾淨前推樣本起算日（凍結首日非嚴格事前）；影子帳冊亦自此日起
+var SHADOW_EVAL_N = 60;          // 影子帳冊滿 60 出勤日才做第一次配對評估（SHADOW-SPEC.md）
+var HOW_ZH = {close:"收盤平", stop:"停損", be_stop:"保本停損", time_stop:"時間停損"};
+function howZh(h){ return Object.prototype.hasOwnProperty.call(HOW_ZH,h)?HOW_ZH[h]:(h||"—"); }
+// 出勤＝action 不是「空手」且損益可解析（與 walkforward_daily.py 的 n_act 同口徑；空手日 pnl_sim=0.0 不算出手）
+function isTrade(r){ return r.action!=="空手" && r.pnl_sim!=="" && isFinite(+r.pnl_sim); }
+// 累積序列的峰值、最大回落（峰值含起始 0）與目前距峰值；pnl 由 pnl_sim 逐列累加，不依賴 cum_pnl 欄
+function ddStats(rows){
+  var cum=0,peak=0,mdd=0;
+  rows.forEach(function(r){ var v=+r.pnl_sim; if(r.pnl_sim!==""&&isFinite(v)){ cum+=v; if(cum>peak)peak=cum; if(cum-peak<mdd)mdd=cum-peak; } });
+  return {cum:cum,peak:peak,mdd:mdd,cur:cum-peak};
+}
 
 // ---- 工具 ----
 function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;")
@@ -272,13 +287,15 @@ function parseCsv(t){
   });
 }
 
+// 圖的 viewBox 寬度跟著實際容器寬（手機約 360px），字級與高度才不會被等比縮到看不清；上限 900
+function chartW(){ var m=document.querySelector("main"); var w=m?m.clientWidth-50:900; return Math.max(320,Math.min(900,Math.round(w))); }
 // ---- 累積損益折線圖（inline SVG 手繪）----
 function cumChart(rows){
   // 序列＝起始 0 ＋逐筆 cum_pnl（CSV 時序舊→新）
   var pts=[0];
   rows.forEach(function(r){var c=+r.cum_pnl;if(r.cum_pnl!==""&&isFinite(c))pts.push(c);});
   if(pts.length<2)return"";
-  var W=900,H=220,padL=56,padR=14,padT=14,padB=22;
+  var W=chartW(),H=220,padL=56,padR=14,padT=14,padB=22;
   var min=Math.min.apply(null,pts),max=Math.max.apply(null,pts);
   if(min===max){min-=1;max+=1;}
   var span=max-min;min-=span*0.08;max+=span*0.08;
@@ -316,48 +333,57 @@ function cumChart(rows){
 function renderLedger(rows){
   var el=document.getElementById("ledger");
   if(!rows.length){el.innerHTML='<div class="loading">尚無記錄</div>';return;}
-  var trades=rows.filter(function(r){return r.pnl_sim!==""&&isFinite(+r.pnl_sim);});
+  var trades=rows.filter(isTrade);
+  var flat=rows.length-trades.length;
   var tot=trades.reduce(function(s,r){return s+ +r.pnl_sim;},0);
   var wins=trades.filter(function(r){return +r.pnl_sim>0;}).length;
-  // 累積與回落：依 CSV 時序（舊→新）掃 cum_pnl，峰值含起始 0
-  var peak=0,cum=0;
-  rows.forEach(function(r){var c=+r.cum_pnl;if(r.cum_pnl!==""&&isFinite(c)){cum=c;if(c>peak)peak=c;}});
-  var dd=cum-peak,ddBad=dd<MDD_BT;
-  var ddTxt=(dd>0?"+":"")+dd.toLocaleString("en-US",{maximumFractionDigits:1});
+  var d=ddStats(rows), ddBad=d.mdd<MDD_BT;
+  var used=Math.round(d.mdd/MDD_BT*100);
+  var clean=rows.filter(function(r){return r.date>=CLEAN_FROM&&isTrade(r);});
+  var cleanTot=clean.reduce(function(s,r){return s+ +r.pnl_sim;},0);
   var h='<div class="card" style="font-size:13px"><div class="mkrow">'+
-    '<span>出勤 <b>'+trades.length+'</b> 筆</span>'+
-    '<span>總損益 <b>'+fmtPnl(tot)+'</b> 點</span>'+
-    '<span>勝率 <b>'+(trades.length?Math.round(wins/trades.length*100)+"%":"—")+'</b></span>'+
-    '<span>目前累積 <b>'+fmtPnl(cum)+'</b> 點</span>'+
-    '<span>目前回落 <b>'+(ddBad?'<span class="db">'+ddTxt+' 已超過回測MDD</span>':ddTxt)+'</b> 點</span>'+
-    '</div></div>';
+    '<span>出勤 <b>'+trades.length+'</b> 筆<span class="mut">（另空手 '+flat+' 日）</span></span>'+
+    '<span>勝率 <b>'+(trades.length?Math.round(wins/trades.length*100)+"%":"—")+'</b><span class="mut">（'+wins+' 勝 '+(trades.length-wins)+' 負）</span></span>'+
+    '<span>累積 <b>'+fmtPnl(d.cum)+'</b> 點</span>'+
+    '<span>最大回落 <b>'+(ddBad?'<span class="db">'+fmtN(d.mdd)+' 已超過回測MDD</span>':fmtN(d.mdd))+'</b> 點<span class="mut">（回測 MDD '+fmtN(MDD_BT)+'，已用 '+used+'%）</span></span>'+
+    '<span>距峰值 <b>'+fmtN(d.cur)+'</b> 點</span>'+
+    '</div><div class="note" style="margin:4px 0 0">乾淨前推樣本（'+CLEAN_FROM+' 起）'+clean.length+' 筆、合計 '+fmtPnl(cleanTot)+' 點；'+
+    '勝率與出勤不含空手日。最大回落＝累積從峰值（含起始 0）往下的最大跌幅，與每日記帳班的停機警戒同口徑。</div></div>';
   h+=cumChart(rows);
-  var cols=[["date","台股日"],["sox_date","SOX日"],["sox_ret","SOX漲跌"],["bucket","級距"],["action","動作"],
-    ["entry_time","進場時間"],["entry_px","進場價"],["exit_px","出場價"],["pnl_sim","損益(點)"],["cum_pnl","累積(點)"]];
+  var cols=[["date","台股日",""],["sox_date","SOX日","opt"],["sox_ret","SOX漲跌","opt"],["bucket","級距","opt"],["action","動作",""],
+    ["entry_time","進場時間","opt"],["entry_px","進場價","opt"],["exit_px","出場價","opt"],["how","出場",""],["pnl_sim","損益(點)",""],["cum_pnl","累積(點)",""]];
+  var SHOW_N=10, rev=rows.slice().reverse();
+  function rowHtml(r,hide){
+    return '<tr'+(hide?' class="more" hidden':'')+'>'+
+      '<td class="l">'+esc(r.date)+'</td><td class="opt">'+esc(r.sox_date)+'</td><td class="opt">'+fmtPct(r.sox_ret)+'</td>'+
+      '<td class="opt">'+esc(r.bucket)+'</td><td>'+esc(r.action)+'</td><td class="opt">'+esc(r.entry_time)+'</td>'+
+      '<td class="opt">'+fmtN(r.entry_px)+'</td><td class="opt">'+fmtN(r.exit_px)+'</td><td>'+(r.action==="空手"?"—":esc(howZh(r.how)))+'</td>'+
+      '<td>'+fmtPnl(r.pnl_sim)+'</td><td>'+fmtN(r.cum_pnl)+'</td></tr>';
+  }
   h+='<div class="tablewrap scrollbox"><table><thead><tr>'+
-    cols.map(function(c,i){return '<th'+(i<1?' class="l"':'')+'>'+c[1]+'</th>';}).join("")+
-    '</tr></thead><tbody>'+
-    rows.slice().reverse().map(function(r){
-      return '<tr>'+
-        '<td class="l">'+esc(r.date)+'</td><td>'+esc(r.sox_date)+'</td><td>'+fmtPct(r.sox_ret)+'</td>'+
-        '<td>'+esc(r.bucket)+'</td><td>'+esc(r.action)+'</td><td>'+esc(r.entry_time)+'</td>'+
-        '<td>'+fmtN(r.entry_px)+'</td><td>'+fmtN(r.exit_px)+'</td><td>'+fmtPnl(r.pnl_sim)+'</td><td>'+fmtN(r.cum_pnl)+'</td>'+
-        '</tr>';
-    }).join("")+'</tbody></table></div>';
+    cols.map(function(c,i){return '<th class="'+(i<1?'l ':'')+c[2]+'">'+c[1]+'</th>';}).join("")+
+    '</tr></thead><tbody id="ledgerBody">'+
+    rev.map(function(r,i){return rowHtml(r,i>=SHOW_N);}).join("")+'</tbody></table></div>';
+  if(rev.length>SHOW_N) h+='<button type="button" class="morebtn" id="ledgerMore">顯示全部 '+rev.length+' 列</button>';
   el.innerHTML=h;
+  var mb=document.getElementById("ledgerMore");
+  if(mb) mb.addEventListener("click",function(){
+    var hid=document.querySelectorAll("#ledgerBody tr.more"), show=hid.length&&hid[0].hidden;
+    hid.forEach(function(tr){tr.hidden=!show;});
+    mb.textContent=show?"只顯示近 "+SHOW_N+" 列":"顯示全部 "+rev.length+" 列";
+  });
 }
 
 // ---- 影子對照（僅觀察）：摘要對照表＋三線累積圖 ----
 function ledgerStats(rows){
-  var trades=rows.filter(function(r){return r.pnl_sim!==""&&isFinite(+r.pnl_sim);});
+  var trades=rows.filter(isTrade);
   var tot=trades.reduce(function(s,r){return s+ +r.pnl_sim;},0);
   var wins=trades.filter(function(r){return +r.pnl_sim>0;}).length;
-  var peak=0,cum=0;
-  rows.forEach(function(r){var c=+r.cum_pnl;if(r.cum_pnl!==""&&isFinite(c)){cum=c;if(c>peak)peak=c;}});
+  var d=ddStats(rows);
   var hows={};
-  trades.forEach(function(r){var h=r.how||"?";hows[h]=(hows[h]||0)+1;});
+  trades.forEach(function(r){var h=howZh(r.how);hows[h]=(hows[h]||0)+1;});
   return {n:trades.length,tot:tot,win:trades.length?Math.round(wins/trades.length*100):null,
-          cum:cum,dd:cum-peak,hows:hows};
+          cum:d.cum,dd:d.mdd,hows:hows};
 }
 function cumChartMulti(series){
   // series: [{name,color,dates(升冪),cums}]; x 軸＝全體日期聯集(升冪)，各線各自從 0 起點接自己的首日
@@ -366,7 +392,7 @@ function cumChartMulti(series){
   var axis=Object.keys(all).sort();
   if(!axis.length)return"";
   var xi={};axis.forEach(function(d,i){xi[d]=i+1;});   // 0 留給各線的起始 0
-  var W=900,H=220,padL=56,padR=14,padT=14,padB=22;
+  var W=chartW(),H=220,padL=56,padR=14,padT=14,padB=22;
   var vals=[0];
   series.forEach(function(s){s.cums.forEach(function(v){vals.push(v);});});
   var min=Math.min.apply(null,vals),max=Math.max.apply(null,vals);
@@ -400,30 +426,35 @@ function cumChartMulti(series){
 }
 function renderShadow(offRows,resA,resB){
   var el=document.getElementById("shadow"); if(!el) return;
-  var defs=[{name:"正式 v3-SL",color:"#4aa8ff",rows:offRows},
+  // 三帳冊同起點比較：正式帳冊只取 CLEAN_FROM（影子首日）起的列，累積由 pnl_sim 重算（不用含 09-04 的 cum_pnl 欄）
+  var off=(offRows||[]).filter(function(r){return r.date>=CLEAN_FROM;});
+  var defs=[{name:"正式 v3-SL",color:"#4aa8ff",rows:off},
             {name:"影子A 1R保本",color:"#e0a63a",rows:resA},
             {name:"影子B 1R保本+時停",color:"#b07aff",rows:resB}];
   if(resA===null&&resB===null){
     el.innerHTML='<div class="loading">影子帳冊載入失敗</div>';return;
   }
   var rowsHtml=defs.map(function(d){
-    if(d.rows===null)return '<tr><td class="l" style="color:'+d.color+'">'+esc(d.name)+'</td><td colspan="6" class="mut">載入失敗</td></tr>';
-    if(!d.rows.length)return '<tr><td class="l" style="color:'+d.color+'">'+esc(d.name)+'</td><td colspan="6" class="mut">尚無記錄</td></tr>';
+    if(d.rows===null)return '<tr><td class="l" style="color:'+d.color+'">'+esc(d.name)+'</td><td colspan="5" class="mut">載入失敗</td></tr>';
+    if(!d.rows.length)return '<tr><td class="l" style="color:'+d.color+'">'+esc(d.name)+'</td><td colspan="5" class="mut">尚無記錄</td></tr>';
     var st=ledgerStats(d.rows);
-    var howTxt=Object.keys(st.hows).sort().map(function(k){return esc(k)+" "+st.hows[k];}).join("｜");
-    return '<tr><td class="l" style="color:'+d.color+'">'+esc(d.name)+'</td>'+
+    var howTxt=Object.keys(st.hows).sort().map(function(k){return '<span style="white-space:nowrap">'+esc(k)+" "+st.hows[k]+'</span>';}).join("<br>");
+    return '<tr><td class="l wrapcell" style="color:'+d.color+'">'+esc(d.name)+'</td>'+
       '<td>'+st.n+'</td><td>'+fmtPnl(st.tot)+'</td>'+
-      '<td>'+(st.win==null?"—":st.win+"%")+'</td><td>'+fmtPnl(st.cum)+'</td>'+
-      '<td>'+fmtN(st.dd)+'</td><td class="l">'+(howTxt||"—")+'</td></tr>';
+      '<td>'+(st.win==null?"—":st.win+"%")+'</td>'+
+      '<td>'+fmtN(st.dd)+'</td><td class="l wrapcell">'+(howTxt||"—")+'</td></tr>';
   }).join("");
-  var h='<div class="tablewrap"><table><thead><tr><th class="l">帳冊</th><th>出勤</th><th>總損益(點)</th><th>勝率</th><th>累積(點)</th><th>目前回落</th><th class="l">出場方式</th></tr></thead><tbody>'+rowsHtml+'</tbody></table></div>';
+  var h='<div class="tablewrap"><table><thead><tr><th class="l">帳冊</th><th>出勤</th><th>總損益</th><th>勝率</th><th>最大回落</th><th class="l">出場</th></tr></thead><tbody>'+rowsHtml+'</tbody></table></div>';
   var series=defs.filter(function(d){return d.rows&&d.rows.length;}).map(function(d){
     var dd=[],cc=[];
-    d.rows.forEach(function(r){var c=+r.cum_pnl;if(r.cum_pnl!==""&&isFinite(c)&&/^\d{4}-\d{2}-\d{2}$/.test(r.date)){dd.push(r.date);cc.push(c);}});
+    var run=0;
+    d.rows.forEach(function(r){var v=+r.pnl_sim;if(r.pnl_sim!==""&&isFinite(v)&&/^\d{4}-\d{2}-\d{2}$/.test(r.date)){run+=v;dd.push(r.date);cc.push(Math.round(run*10)/10);}});
     return {name:d.name,color:d.color,dates:dd,cums:cc};
   });
   h+=cumChartMulti(series);
-  h+='<div class="note">影子帳冊與正式帳冊同訊號同進場，只有出場規則不同；差異全屬出場效果。以上為模擬觀察、非投資建議。</div>';
+  var nA=(resA&&resA.length)?ledgerStats(resA).n:0;
+  h+='<div class="note">三帳冊皆自 '+CLEAN_FROM+' 起比較（正式帳冊略去 09-04 一列）。影子評估進度 '+Math.min(nA,SHADOW_EVAL_N)+'/'+SHADOW_EVAL_N+' 出勤日。'+
+     '影子帳冊與正式帳冊同訊號同進場，只有出場規則不同；差異全屬出場效果。出勤、勝率不含空手日。以上為模擬觀察、非投資建議。</div>';
   el.innerHTML=h;
 }
 

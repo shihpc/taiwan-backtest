@@ -1,0 +1,13 @@
+{
+ "method": "White (2000) Reality Check；統計量＝√T×平均日損益差（%，候選−BASE，空手日計 0）；circular block bootstrap block=10、B=5000、seed=42；同一組重抽日套用全部變體",
+ "T_days": 453,
+ "K_variants": 48,
+ "best_by_daily_mean": "F4b_大跌short0845",
+ "best_daily_mean_diff_pct": 0.005706174933781116,
+ "p_reality_check_best": 0.989,
+ "finalist": null,
+ "finalist_daily_mean_diff_pct": null,
+ "p_finalist_snooping_adjusted": null,
+ "p_finalist_naive_single_test": null,
+ "note": "不作閘門（規格 §3.4）。p_finalist_snooping_adjusted＝最終候選統計量在『K 個變體中心化最大值』bootstrap 分布中的右尾比例。"
+}
