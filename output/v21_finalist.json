@@ -1,0 +1,203 @@
+{
+ "spec": "docs/v5-research-spec.md",
+ "spec_commit": "8621dbb",
+ "inherits": "docs/v4-research-spec.md",
+ "inherits_commit": "45a9888",
+ "code_head_at_run": "8621dbb47f1377ed7d9a8190980dd7e9578e1ed9",
+ "stage": "第一段完成：依 v5 閘門選出最終候選；驗證段尚未跑",
+ "gates": [
+  "T1",
+  "T2",
+  "T3",
+  "T4",
+  "T5",
+  "T6"
+ ],
+ "gates_note": "v5 刪除 T2b（訓練段）與 V6（驗證段）",
+ "train_period": [
+  "2023-08-14",
+  "2025-06-30"
+ ],
+ "val_period": [
+  "2025-07-01",
+  "2026-08-20"
+ ],
+ "fingerprints": {
+  "data/all_bars.parquet": "972d2f9d8b50a95e",
+  "data/all_taiex_bars.parquet": "6211ecccfabda760",
+  "data/us_sox.parquet": "1df482cc8ef8a7af",
+  "data/us_sox_long.parquet": "b23a1ea79cfa273d"
+ },
+ "cost_points": 2.0,
+ "fill_model": "gap",
+ "slip_main": 0.0,
+ "train_constants": {
+  "P80": 0.013512828102335677,
+  "P90": 0.01504263966737298,
+  "P20": 0.008154141326344356,
+  "_note": "vol20＝前 20 交易日日盤振幅/前日收盤平均；分位取訓練段 status=ok 且 vol20 非缺值之日（numpy linear）",
+  "_n_days": 432
+ },
+ "stage1_source": "output/v20_train_all.csv（v4，沿用）",
+ "stage1_passers_v5": [
+  "F2b_N5",
+  "F4b_小漲flat"
+ ],
+ "stage2_inputs": {
+  "F1": [],
+  "F2": [
+   "F2b_N5"
+  ],
+  "F3": [],
+  "F4": [
+   "F4b_小漲flat"
+  ]
+ },
+ "n_stage2": 1,
+ "n_combo_neighbor_checks": 1,
+ "stage2": [
+  {
+   "id": "F2b_N5+F4b_小漲flat",
+   "cfg": {
+    "t1": 0.01,
+    "t2": 0.02,
+    "act": "小漲flat",
+    "vol": null,
+    "trail": null,
+    "be": null,
+    "tstop": null,
+    "entry": [
+     "confirm",
+     5
+    ],
+    "filt": null
+   },
+   "gates": {
+    "T1": false,
+    "T2": true,
+    "T2b": false,
+    "T3": true,
+    "T4": true,
+    "T6": true,
+    "T5": true,
+    "pass_v5": false
+   },
+   "n": 145,
+   "d_ev_pct": 0.06069630830799218,
+   "d_wr": 0.03395577958529039,
+   "neighbor_check": "F2b_N15+F4b_小漲flat:+0.0608; F4b_小漲flat無數值鄰居→組合兩半ΔWR +0.0392/+0.0315"
+  }
+ ],
+ "selftest": {
+  "rerun_vs_v4_csv_max_abs_diff": 7.105427357601002e-15,
+  "note": "48 個變體以同一程式重算，數值欄與 v4 CSV 逐欄 |差|<1e-9；T1/T2/T2b/T3/T4/T6 判定一致"
+ },
+ "base": {
+  "cfg": {
+   "t1": 0.01,
+   "t2": 0.02,
+   "act": null,
+   "vol": null,
+   "trail": null,
+   "be": null,
+   "tstop": null,
+   "entry": null,
+   "filt": null
+  },
+  "train": {
+   "n": 301,
+   "wr": 0.53156146179402,
+   "ev_pct": 0.11620617272830501,
+   "ev_pts": 24.634551495016613,
+   "tot_pct": 34.978057991219806,
+   "tot_pts": 7415.0,
+   "mdd": -1164.0,
+   "stop_rate": 0.132890365448505,
+   "max_loss": -183.0,
+   "active_rate": 0.6644591611479028,
+   "es95": -178.8125,
+   "exposure_bars": 254.265780730897,
+   "yearly_tot_pct": {
+    "2023": 4.361,
+    "2024": 19.456,
+    "2025": 11.161
+   }
+  }
+ },
+ "finalist": {
+  "id": "F4b_小漲flat",
+  "family": "F4",
+  "sub": "F4b",
+  "star": false,
+  "cfg": {
+   "t1": 0.01,
+   "t2": 0.02,
+   "act": "小漲flat",
+   "vol": null,
+   "trail": null,
+   "be": null,
+   "tstop": null,
+   "entry": null,
+   "filt": null
+  },
+  "train": {
+   "n": 201,
+   "wr": 0.5472636815920398,
+   "ev_pct": 0.1583973129814861,
+   "ev_pts": 33.995024875621894,
+   "tot_pct": 31.837859909278706,
+   "tot_pts": 6833.0,
+   "mdd": -1051.0,
+   "stop_rate": 0.10945273631840796,
+   "max_loss": -183.0,
+   "active_rate": 0.44370860927152317,
+   "es95": -176.45454545454547,
+   "exposure_bars": 248.69651741293532,
+   "yearly_tot_pct": {
+    "2023": 3.14,
+    "2024": 20.421,
+    "2025": 8.277
+   }
+  },
+  "delta_vs_base": {
+   "d_wr": 0.01570221979801978,
+   "d_ev_pct": 0.04219114025318109,
+   "d_ev_pts": 9.360473380605281,
+   "d_tot_pct": -3.140198081941101,
+   "d_mdd": 113.0,
+   "h1_d_ev": 0.030876108677279926,
+   "h2_d_ev": 0.05050721993991886,
+   "h1_d_wr": 0.019704433497536922,
+   "h2_d_wr": 0.014452214452214451,
+   "slip1_d_ev": 0.042341660160740105,
+   "slip2_d_ev": 0.04249218006829915
+  },
+  "gates": {
+   "T1": true,
+   "T2": true,
+   "T2b": false,
+   "T3": true,
+   "T4": true,
+   "T5": true,
+   "T6": true,
+   "pass_v5": true
+  }
+ },
+ "conclusion": "有唯一最終候選（commit 後才可跑驗證段）",
+ "runner_up": [
+  "F2b_N5"
+ ],
+ "wrc": {
+  "method": "同 v4（analysis20_v4_train.py）：統計量＝√T×平均日損益差（%，候選−BASE，空手日計 0）；circular block bootstrap block=10、B=5000、seed=42",
+  "T_days": 453,
+  "K_variants": 49,
+  "best_by_daily_mean": "F4b_大跌short0845",
+  "best_daily_mean_diff_pct": 0.005706174933781116,
+  "p_reality_check_best": 0.989,
+  "finalist": "F4b_小漲flat",
+  "finalist_daily_mean_diff_pct": -0.006932004595896482,
+  "p_finalist_snooping_adjusted": 1.0,
+  "p_finalist_naive_single_test": 0.7122,
+  "note": "不作閘門（v4 §3.4）。v5 的條件在看過 v4 訓練段結果後才改（v5 §2），此 p 值不反映那層事後選擇。"
+ }
+}
