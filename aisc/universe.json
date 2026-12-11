@@ -1,5 +1,5 @@
 {
- "version": "float-2026-11",
+ "version": "float-2026-12",
  "frozen_at": "2026-10-02",
  "note": "現行候選池（2026-10-13 使用者裁定浮動）：台股每月 11 號起第一班依 postmkt data/screen/screen.json（明年預估 EPS ≥ 20 初篩）整池替換，由 aisc/universe_refresh.py 執行、每次換池記入 changes；美股 24 檔維持 2026-10-02 凍結。2026-10-02 的凍結 117 檔另存 universe_v1.json，v2 回測讀它。",
  "changes": [
@@ -39,6 +39,24 @@
    ],
    "removed": [
     "6488"
+   ]
+  },
+  {
+   "date": "2026-12-11",
+   "reason": "每月 11 號浮動換池（台股；美股維持凍結）",
+   "source": {
+    "file": "postmkt data/screen/screen.json",
+    "date": "2026-12-11",
+    "generated_at": "2026-12-11T15:21:45+08:00",
+    "min_feps": 20,
+    "n": 98
+   },
+   "added": [
+    "2615",
+    "6782"
+   ],
+   "removed": [
+    "3526"
    ]
   }
  ],
@@ -148,6 +166,10 @@
    "name": "長榮"
   },
   {
+   "code": "2615",
+   "name": "萬海"
+  },
+  {
    "code": "3006",
    "name": "晶豪科"
   },
@@ -214,10 +236,6 @@
   {
    "code": "3443",
    "name": "創意"
-  },
-  {
-   "code": "3526",
-   "name": "凡甲"
   },
   {
    "code": "3529",
@@ -370,6 +388,10 @@
   {
    "code": "6781",
    "name": "AES-KY"
+  },
+  {
+   "code": "6782",
+   "name": "視陽"
   },
   {
    "code": "6805",
@@ -542,5 +564,5 @@
    "name": "Astera Labs"
   }
  ],
- "tw_refreshed_at": "2026-11-11"
+ "tw_refreshed_at": "2026-12-11"
 }
