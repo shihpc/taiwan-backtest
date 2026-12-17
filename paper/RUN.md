@@ -1,0 +1,28 @@
+# 紙上執行器怎麼跑（第 2 階段，不送任何單）
+
+規格：paper-spec.md（2026-12-17T16:21:38Z 凍結，sha256 見 paper-spec.sha256）。
+
+## 上線前一次性
+1. 主機上 clone 本 repo（`paper/` 會自動讀上一層的 `walkforward/` 休市日與前推帳），輸出寫在 `paper/` 底下，可用 `PAPER_DIR` 改位置。
+2. 環境變數：`FINMIND_TOKEN`（現有 sponsor token）。
+3. `python3 paper_runner.py probe` 印出期貨快照原始資料，找出小台近月與次月的 `futures_id`，
+   填進 `MTX_SNAPSHOT_ID`、`MTX_SNAPSHOT_ID_NEXT`（每月換月後更新）。
+
+## 排程（台北時間）
+```
+CRON_TZ=Asia/Taipei
+30 8 * * 1-5   cd ~/taiwan-backtest/paper && python3 paper_runner.py plan
+44 8 * * 1-5   cd ~/taiwan-backtest/paper && flock -n /tmp/mtx-paper.lock python3 paper_runner.py run
+*/10 9-13 * * 1-5 cd ~/taiwan-backtest/paper && flock -n /tmp/mtx-paper.lock python3 paper_runner.py run
+30 22 * * 1-5  cd ~/taiwan-backtest && git pull -q; cd paper && python3 paper_runner.py reconcile
+```
+`run` 每輪寫 state 檔，當機後下一個 10 分鐘班會從檔案接續；flock 防止兩個同時跑。
+
+## 輸出
+- `plans/`、`state/`：每日計畫與狀態
+- `paper_ledger.csv`：紙上帳冊（欄位同前推帳，加 pnl_cost3、source、flags）
+- `reconcile.csv`：每天一致與否和原因，最後一欄是連續一致天數，滿 20 天過第 2 道門檻
+
+## 測試
+`python3 paper/test_paper.py`（需 pandas、pyarrow）：訊號邊界、重啟接續、停損與防護、對帳、
+確認程式裡沒有下單碼，以及 2023-08 到 2026-08 共 734 天 1 分 K 回放與獨立算法逐日比對。
