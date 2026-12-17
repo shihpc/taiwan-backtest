@@ -82,6 +82,7 @@
   `shadow_daily.py`（影子對照帳冊 `ledger_shadow_1rbe.csv`／`ledger_shadow_1rbe_ts.csv`，規格
   `SHADOW-SPEC.md`，首日 2026-09-07，**只觀察不影響正式策略**）＋離線測試 `test_shadow.py`
   ＋共用模組 `twse_holidays.py`（國定假日判定，兩支腳本共用）與其離線測試 `test_holidays.py`。
+- `paper/`（2026-12-17 新增，第 2 階段紙上自動化，**尚未排程**）：`paper_runner.py` 以即時快照模擬 v3-SL（plan／run／reconcile／probe／replay），規格 `paper-spec.md` 先於程式 commit、不回改；**沒有任何下單碼、不連券商**，與 `walkforward/ledger.csv` 逐日對帳，連續 20 個交易日一致才進模擬單階段。上機步驟見 `paper/RUN.md`；離線測試 `python3 paper/test_paper.py`。
 - `scripts/`：`analysis2.py`~`analysis19_bracket.py` 的研究腳本序列（全程留檔，刻意保留挖掘軌跡）
   ＋ `fetch_*.py`／`mtx_range_fade_backtest.py` 取數腳本（需 `FINMIND_TOKEN` Sponsor）。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
