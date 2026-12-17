@@ -76,6 +76,14 @@ def make_plan(target: dt.date, sox_rows: list[dict]) -> dict:
     return plan
 
 
+def prev_weekday(d: dt.date) -> dt.date:
+    """目標日前一個平日 = 預期的「前晚」美股交易日(美股休市日不另排, 該日會記 no_sox)。"""
+    d -= dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= dt.timedelta(days=1)
+    return d
+
+
 def is_settlement_day(d: dt.date) -> bool:
     """每月第三個週三。"""
     return d.weekday() == 2 and 15 <= d.day <= 21
@@ -192,6 +200,8 @@ class Session:
             if self.last_px is None:
                 self._flag("no_data")
             else:
+                if dt.datetime.fromisoformat(self.last_ts).time() < dt.time(13, 40):
+                    self._flag("stale_close")   # 最後一筆離 13:44 太遠(多半是當機)
                 self.exit_px, self.how, self.state = self.last_px, "close", "EXITED"
         if self.state == "WAIT":          # 一整天沒有可用快照
             self._flag("no_data")
@@ -284,8 +294,16 @@ def reconcile(paper_path: Path, ledger_path: Path, out_path: Path) -> int:
     paper = list(csv.DictReader(open(paper_path))) if paper_path.exists() else []
     led = {r["date"]: r for r in csv.DictReader(open(ledger_path))}
     out, streak = [], 0
-    for p in sorted(paper, key=lambda r: r["date"]):
-        l = led.get(p["date"])
+    pap = {r["date"]: r for r in paper}
+    start = min(pap) if pap else None
+    # 紙上開始後, 前推帳有記帳而紙上沒有的日子算不一致(當機或漏跑不能被略過)
+    days = sorted(set(pap) | {d for d in led if start and d >= start})
+    for day in days:
+        p, l = pap.get(day), led.get(day)
+        if p is None:
+            streak = 0
+            out.append({"date": day, "result": "不一致", "reasons": "紙上缺資料", "streak": 0})
+            continue
         if l is None:
             out.append({"date": p["date"], "result": "待比", "reasons": "", "streak": streak})
             continue
@@ -322,8 +340,10 @@ def fetch_sox(target: dt.date) -> list[dict]:
 
 
 def snapshot_id(target: dt.date) -> str:
-    if is_settlement_day(target) and os.environ.get("MTX_SNAPSHOT_ID_NEXT"):
-        return os.environ["MTX_SNAPSHOT_ID_NEXT"]
+    if is_settlement_day(target):
+        if os.environ.get("MTX_SNAPSHOT_ID_NEXT"):
+            return os.environ["MTX_SNAPSHOT_ID_NEXT"]
+        print("結算日但未設 MTX_SNAPSHOT_ID_NEXT, 改用近月")
     sid = os.environ.get("MTX_SNAPSHOT_ID", "")
     if not sid:
         sys.exit("先跑 probe 確認小台代碼, 再設 MTX_SNAPSHOT_ID")
@@ -333,7 +353,7 @@ def snapshot_id(target: dt.date) -> str:
 def fetch_snapshot(sid: str) -> Snap | None:
     """FinMind taiwan_futures_snapshot。欄位依官方文件; 代碼格式未驗證(見 probe)。"""
     rows = finmind_get(SNAP_API, {"data_id": sid})
-    rows = [r for r in rows if str(r.get("futures_id")) == sid] or rows
+    rows = [r for r in rows if str(r.get("futures_id")) == sid]  # 找不到就當沒資料, 不拿別的合約
     if not rows:
         return None
     r = rows[0]
@@ -385,9 +405,18 @@ def cmd_plan(target: dt.date, deadline: dt.datetime | None = None):
         print(plan_p.read_text()); return
     if (why := _skip(target)):
         print(f"{target} 非交易日: {why}"); return
+    want = str(prev_weekday(target))
     while True:
-        plan = make_plan(target, fetch_sox(target))
-        if plan["sox_date"] or not deadline or dt.datetime.now(TPE) >= deadline:
+        try:
+            plan = make_plan(target, fetch_sox(target))
+        except Exception as e:  # 網路或 API 錯: 視同還沒拿到
+            print("費半抓取失敗:", type(e).__name__)
+            plan = make_plan(target, [])
+        if plan["sox_date"] >= want:
+            break
+        if not deadline or dt.datetime.now(TPE) >= deadline:
+            # 規格 §3.1: 08:40 仍拿不到前晚費半 -> no_sox, 當天不進場
+            plan = dict(make_plan(target, []), stale_sox_date=plan["sox_date"])
             break
         time.sleep(60)                     # 08:40 前每分鐘重試
     if plan["settlement"]:
@@ -399,6 +428,8 @@ def cmd_plan(target: dt.date, deadline: dt.datetime | None = None):
 def cmd_run(target: dt.date):
     plan_p, state_p = _paths(str(target))
     if not plan_p.exists():
+        if (why := _skip(target)):
+            print(f"{target} 非交易日: {why}"); return
         sys.exit("沒有今日計畫, 先跑 plan")
     plan = json.loads(plan_p.read_text())
     sess = Session.from_json(state_p.read_text()) if state_p.exists() else Session(plan)

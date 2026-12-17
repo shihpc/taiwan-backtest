@@ -105,6 +105,45 @@ def test_stop_long_and_guards():
     assert lim.state == "FLAT" and "limit" in lim.flags
 
 
+def test_short_stop_and_snapshot_limit():
+    s = P.Session(plan_of("空1000"))
+    s.on_snapshot(snap(10, 0, 5, 40000, 40500, 39800, 40000))   # 進場, H0=40500
+    s.on_snapshot(snap(10, 30, 0, 40000, 40500, 39800, 40250))  # 停損價 40300 未到
+    assert s.state == "IN_POSITION"
+    s.on_snapshot(snap(11, 0, 0, 40000, 40500, 39800, 40310))   # 收盤價觸及
+    assert s.how == "stop" and s.exit_px == 40300.0
+    m = P.Session(plan_of("空1000"))                              # 規格 §2 已知限制
+    m.on_snapshot(snap(10, 0, 5, 40000, 40500, 39800, 40000))
+    m.on_snapshot(snap(10, 30, 0, 40000, 40500, 39800, 40100))  # 盤中摸到 40350 但沒創新高
+    assert m.state == "IN_POSITION"
+
+
+def test_stale_sox_and_prev_weekday():
+    assert P.prev_weekday(dt.date(2026, 12, 21)) == dt.date(2026, 12, 18)  # 週一 -> 週五
+    sox = [{"date": "2026-12-10", "Close": 100.0}, {"date": "2026-12-11", "Close": 101.0}]
+    plan = P.make_plan(dt.date(2026, 12, 18), sox)
+    assert plan["sox_date"] < str(P.prev_weekday(dt.date(2026, 12, 18)))
+    # cmd_plan: 過了 08:40 仍是舊費半 -> no_sox 空手
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        old = (P.OUT, P.fetch_sox, P._skip)
+        P.OUT, P.fetch_sox, P._skip = Path(d), (lambda t: sox), (lambda t: None)
+        try:
+            P.cmd_plan(dt.date(2026, 12, 18), deadline=dt.datetime(2000, 1, 1, tzinfo=TPE))
+            got = json.loads((Path(d) / "plans" / "2026-12-18.json").read_text())
+        finally:
+            P.OUT, P.fetch_sox, P._skip = old
+        assert got["action"] == "空手" and "no_sox" in got["flags"] and got["stale_sox_date"] == "2026-12-11"
+
+
+def test_stale_close_flag():
+    s = P.Session(plan_of("多0845"))
+    s.on_snapshot(snap(8, 45, 2, 40000, 40000, 40000, 40000))
+    s.on_snapshot(snap(9, 10, 0, 40000, 40050, 39950, 40020))
+    row = s.finalize()
+    assert row["how"] == "close" and "stale_close" in row["flags"]
+
+
 def test_reconcile_and_streak():
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
@@ -125,6 +164,17 @@ def test_reconcile_and_streak():
         assert streak == 20
         rec = list(csv.DictReader(open(d / "r.csv")))
         assert rec[1]["result"] == "不一致" and "停損判定" in rec[1]["reasons"]
+        # 紙上漏一天 -> 不一致並歸零; 前推帳缺一天 -> 待比不中斷
+        del pap_rows[10]
+        led_rows.pop(15)
+        for path, rows, cols in ((d / "l.csv", led_rows, P.COLS[:11]), (d / "p.csv", pap_rows, P.COLS)):
+            with open(path, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=cols)
+                w.writeheader(); w.writerows(rows)
+        assert P.reconcile(d / "p.csv", d / "l.csv", d / "r.csv") == 10
+        rec = {r["date"]: r for r in csv.DictReader(open(d / "r.csv"))}
+        assert rec[str(dt.date(2027, 1, 11))]["reasons"] == "紙上缺資料"
+        assert rec[str(dt.date(2027, 1, 16))]["result"] == "待比"
 
 
 def test_no_order_code():
@@ -135,6 +185,7 @@ def test_no_order_code():
 
 if __name__ == "__main__":
     test_buckets(); test_restart_same_result(); test_stop_long_and_guards()
+    test_short_stop_and_snapshot_limit(); test_stale_sox_and_prev_weekday(); test_stale_close_flag()
     test_reconcile_and_streak(); test_no_order_code()
     test_replay_vs_direct()
     print("全部通過")
