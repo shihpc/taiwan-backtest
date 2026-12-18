@@ -21,8 +21,10 @@ MTX=""; MTX_NEXT=""; SKIP_TESTS=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --mtx) MTX="${2:-}"; shift 2 ;;
-    --mtx-next) MTX_NEXT="${2:-}"; shift 2 ;;
+    --mtx|--mtx-next)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 需要一個非空的代碼" >&2; exit 2; }
+      if [ "$1" = --mtx ]; then MTX="$2"; else MTX_NEXT="$2"; fi
+      shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -33,6 +35,34 @@ fi
 for v in "$MTX" "$MTX_NEXT"; do
   [[ -z "$v" || "$v" =~ ^[A-Za-z0-9_]+$ ]] || { echo "代碼只能含英數與底線：$v" >&2; exit 2; }
 done
+# 走哪一段只看「這次命令列有沒有給代碼」，不看 paper.env 裡的舊值（否則裝過一次後無參數重跑會變成重裝 cron）
+PHASE2=0; [ -n "$MTX" ] && PHASE2=1
+
+# 第二段：先判定主機時區，不支援就在寫任何檔之前停下
+# 依系統時區（cron 用的是系統時區，不是這個 shell 的 TZ 變數）決定 cron 時間，並在區段內明寫 CRON_TZ
+host_tz() {
+  local n=""
+  n="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+  if [ -z "$n" ] && [ -L /etc/localtime ]; then n="$(readlink -f /etc/localtime | sed -n 's|.*/zoneinfo/||p')"; fi
+  if [ -z "$n" ] && [ -f /etc/timezone ]; then n="$(head -n1 /etc/timezone)"; fi
+  if [ -z "$n" ] && [ ! -e /etc/localtime ] && [ "$(env -u TZ date +%z)" = "+0000" ]; then n="UTC"; fi
+  printf '%s' "$n"
+}
+if [ "$PHASE2" = 1 ]; then
+  HOST_TZ="$(host_tz)"
+  case "$HOST_TZ" in
+    UTC|Etc/UTC|UCT|Etc/UCT|Universal|Etc/Universal|Zulu|Etc/Zulu|GMT|Etc/GMT|Etc/GMT0|GMT0)
+      CRON_TZ_LINE="CRON_TZ=UTC"
+      H_PLAN="30 0"; H_RUN="44 0"; H_LOOP="*/10 1-5"; H_REC="30 14"
+      TZNOTE="主機時區 $HOST_TZ，已換算成 UTC（台北 08:30＝UTC 00:30，同一個星期幾）" ;;
+    Asia/Taipei)
+      CRON_TZ_LINE="CRON_TZ=Asia/Taipei"
+      H_PLAN="30 8"; H_RUN="44 8"; H_LOOP="*/10 9-13"; H_REC="30 22"
+      TZNOTE="主機時區 Asia/Taipei，照 RUN.md 原時間" ;;
+    *) echo "主機時區「${HOST_TZ:-無法判定}」不是 UTC 或 Asia/Taipei，請手動換算 RUN.md 的時間；未寫入任何檔、未改動 crontab" >&2; exit 6 ;;
+  esac
+  command -v crontab >/dev/null || { echo "主機沒有 crontab 指令；未寫入任何檔" >&2; exit 6; }
+fi
 
 say()  { echo "== $*"; }
 mask() { sed -E 's/(token=)[^&[:space:]"'"'"']+/\1***/g'; }
@@ -101,7 +131,7 @@ else
 fi
 
 # ── 4. probe（第一段）或 5. 裝 cron（第二段）────────────────────────
-if [ -z "$MTX" ]; then
+if [ "$PHASE2" = 0 ]; then
   say "4. probe：列出小台候選 futures_id（需盤中）"
   set +e
   ( set -a; . "$PAPER_ENV"; set +a; cd "$REPO_DIR/paper" && python3 -u paper_runner.py probe ) 2>&1 | mask | python3 -c '
@@ -127,7 +157,7 @@ for fid, r in sorted(seen.items()):
   cat <<EOF
 
 下一步：從上面挑出小台「近月」與「次月」的 futures_id（看 date 是今天、close 合理、成交量大的那筆是近月），再跑：
-  bash $0 --mtx <近月> --mtx-next <次月> --skip-tests
+  bash "$0" --mtx <近月> --mtx-next <次月> --skip-tests
 EOF
   exit 0
 fi
@@ -159,22 +189,30 @@ exit "\${PIPESTATUS[0]}"
 EOF
 chmod 700 "$WRAPPER"
 
-# cron 時間：依主機時區換算，不依賴 CRON_TZ（Debian/Ubuntu 的 cron 不一定支援）
-off="$(date +%z)"
-case "$off" in
-  +0000) H_PLAN="30 0"; H_RUN="44 0"; H_LOOP="*/10 1-5"; H_REC="30 14"; TZNOTE="主機為 UTC，已換算（台北 08:30＝UTC 00:30，同一個星期幾）" ;;
-  +0800) H_PLAN="30 8"; H_RUN="44 8"; H_LOOP="*/10 9-13"; H_REC="30 22"; TZNOTE="主機為台北時區，照 RUN.md 原時間" ;;
-  *) echo "主機時區偏移 $off 不是 UTC 或 +0800，請手動換算後再裝；未改動 crontab" >&2; exit 6 ;;
-esac
+# cron 區段：時間已依主機時區換算（見檔頭 host_tz），區段內再明寫 CRON_TZ＝主機時區。
+# 支援 CRON_TZ 的 cron（cronie 等）會以它為準、蓋過前面別的 CRON_TZ；不支援的只當成一個環境變數，
+# 值等於系統時區、無副作用。區段一律放在 crontab 最後。
 BLOCK="# BEGIN paper-runner（install_paper.sh 產生；台北 08:30 plan／08:44 run／09-13 每 10 分 run／22:30 reconcile）
+$CRON_TZ_LINE
 $H_PLAN * * 1-5 $WRAPPER plan
 $H_RUN * * 1-5 $WRAPPER run
 $H_LOOP * * 1-5 $WRAPPER run
 $H_REC * * 1-5 $WRAPPER reconcile
 # END paper-runner"
 
-command -v crontab >/dev/null || { echo "主機沒有 crontab 指令" >&2; exit 6; }
 current="$(crontab -l 2>/dev/null || true)"
+nb="$(printf '%s\n' "$current" | grep -c '^# BEGIN paper-runner' || true)"
+ne="$(printf '%s\n' "$current" | grep -c '^# END paper-runner' || true)"
+if [ "$nb" != "$ne" ] || [ "$nb" -gt 1 ]; then
+  echo "crontab 裡 paper-runner 的 BEGIN/END 標記不成對（BEGIN $nb、END $ne），請手動整理；未改動 crontab" >&2; exit 6
+fi
+# 區段外若有不同時區的 TZ／CRON_TZ 設定，cron 實作行為不一，停下來讓人看
+tzlines="$(printf '%s\n' "$current" | sed '/^# BEGIN paper-runner/,/^# END paper-runner/d' \
+  | grep -E '^[[:space:]]*(CRON_TZ|TZ)[[:space:]]*=' | grep -vxF "${CRON_TZ_LINE}" | grep -vx "TZ=${CRON_TZ_LINE#CRON_TZ=}" || true)"
+if [ -n "$tzlines" ]; then
+  echo "crontab 已有其他時區設定，會影響本區段的執行時間；請先確認後再裝。未改動 crontab：" >&2
+  printf '%s\n' "$tzlines" | sed 's/^/  /' >&2; exit 6
+fi
 if [ -n "$current" ]; then
   bak="$HOME/crontab.bak.$(date +%Y%m%d%H%M%S)"
   printf '%s\n' "$current" > "$bak"; chmod 600 "$bak"
