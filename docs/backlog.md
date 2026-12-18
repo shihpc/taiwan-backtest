@@ -12,3 +12,4 @@
 - 結算日（每月第三個週三）近月 13:30 收盤，v3-SL 與前推帳都沒有換月規則，需另訂規格並回測；`paper/` 目前只標 settlement 旗標（2026-12-17 登錄）。
 - FinMind `taiwan_futures_snapshot` 的小台代碼格式官方文件未列，上線前要在主機跑 `paper_runner.py probe` 確認（2026-12-17 登錄）。
 - `paper/install_paper.sh` 驗收留下的小問題（2026-12-18 登錄，PR #12 獨立驗收）：wrapper 未設 PATH，cron 的 python3 可能不是安裝時檢查過 pandas 的那支；flock 拿不到鎖與真失敗在 log 都是 rc=1，盤中每 10 分一行；log 無輪替；`paper.env` 已存在時 `TOKEN_FILE` 不生效（換 token 要先刪）；同一秒重跑備份檔名相同；repo 身分檢查是子字串比對；pull 失敗一律說「分歧」；摘要的 python 片段失敗時無訊息結束（crontab 已裝好）；第二段遇到 crontab 時區衝突時 `paper.env`／wrapper 已先寫入（無害）。
+- `paper/install_paper.sh` 第二輪驗收（51791a1）的小問題（2026-12-18 登錄）：crontab 裡 END 標記在 BEGIN 之前時成對檢查會放行、sed 會刪到檔尾（有備份）；休市行事曆讀不到時 `::warning::`（含例外與網址）會混進「下個交易日」摘要；RUN.md 寫「非 root 時」而程式實際看 `/var/log` 可不可寫；時區衝突判定偏保守（`CRON_TZ=Etc/UTC` 等同值寫法也會擋）。
