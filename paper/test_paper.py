@@ -183,9 +183,47 @@ def test_no_order_code():
         assert w not in src, w
 
 
+def test_token_in_header_not_url():
+    """token 只能出現在 Authorization 標頭；params 與網址都不得帶 token。"""
+    import os
+    import types
+    calls = []
+
+    class _R:
+        def json(self):
+            return {"status": 200, "data": []}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.append((url, dict(params or {}), dict(headers or {})))
+        return _R()
+
+    tok = "TESTTOKEN_abc.123"
+    saved_mod, saved_tok = sys.modules.get("requests"), os.environ.get("FINMIND_TOKEN")
+    sys.modules["requests"] = types.SimpleNamespace(get=fake_get)
+    os.environ["FINMIND_TOKEN"] = tok
+    try:
+        P.fetch_sox(dt.date(2026, 12, 18))
+        P.finmind_get(P.SNAP_API, {"data_id": "X"})
+    finally:
+        if saved_mod is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = saved_mod
+        if saved_tok is None:
+            os.environ.pop("FINMIND_TOKEN", None)
+        else:
+            os.environ["FINMIND_TOKEN"] = saved_tok
+    assert len(calls) == 2
+    for url, params, headers in calls:
+        assert headers.get("Authorization") == f"Bearer {tok}"
+        assert "token" not in params and tok not in url and tok not in repr(params)
+    src = Path(P.__file__).read_text()
+    assert "token=tok" not in src
+
+
 if __name__ == "__main__":
     test_buckets(); test_restart_same_result(); test_stop_long_and_guards()
     test_short_stop_and_snapshot_limit(); test_stale_sox_and_prev_weekday(); test_stale_close_flag()
-    test_reconcile_and_streak(); test_no_order_code()
+    test_reconcile_and_streak(); test_no_order_code(); test_token_in_header_not_url()
     test_replay_vs_direct()
     print("全部通過")
