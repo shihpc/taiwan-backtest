@@ -325,7 +325,8 @@ def finmind_get(url, params):
     tok = os.environ.get("FINMIND_TOKEN", "")
     if not tok:
         sys.exit("需要 FINMIND_TOKEN")
-    r = requests.get(url, params=dict(params, token=tok), timeout=30)
+    # token 走 Authorization 標頭、不進網址：requests 的連線例外訊息會帶完整網址，放 query 會漏進 cron log
+    r = requests.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=30)
     j = r.json()
     if j.get("status") not in (200, None):
         raise RuntimeError(f"FinMind 失敗: {j.get('msg')}")
@@ -439,7 +440,7 @@ def cmd_run(target: dt.date):
         try:
             s = fetch_snapshot(sid)
         except Exception as e:  # 網路錯: 下一輪再試, 斷太久由 gap 旗標記錄
-            print("快照失敗:", e); s = None
+            print("快照失敗:", type(e).__name__); s = None
         if s and s.ts.date() == target:
             sess.on_snapshot(s, now=dt.datetime.now(TPE))
             state_p.write_text(sess.to_json())  # 每輪都寫, 重啟可接續

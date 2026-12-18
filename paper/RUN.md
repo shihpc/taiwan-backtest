@@ -3,6 +3,8 @@
 規格：paper-spec.md（2026-12-17T16:21:38Z 凍結，sha256 見 paper-spec.sha256）。
 
 ## 上線前一次性
+**自動安裝**：`git clone https://github.com/shihpc/taiwan-backtest ~/taiwan-backtest`（已有就略過），盤中跑 `bash ~/taiwan-backtest/paper/install_paper.sh`（取 token、跑測試、probe 列小台候選），確認代碼後跑 `bash ~/taiwan-backtest/paper/install_paper.sh --mtx <近月> --mtx-next <次月> --skip-tests`（寫 `~/.config/paper.env`（600）、包裝腳本 `~/.local/bin/paper_cron.sh`、依系統時區換算、區段內明寫 `CRON_TZ` 的四行 cron；主機時區只接受 UTC 或 Asia/Taipei，crontab 已有其他時區設定時停下不裝）。log 在 `/var/log/paper_runner.log`（非 root 時 `~/paper_runner.log`）。換月只要重跑第二段。以下為手動步驟。
+
 1. 主機上 clone 本 repo（`paper/` 會自動讀上一層的 `walkforward/` 休市日與前推帳），輸出寫在 `paper/` 底下，可用 `PAPER_DIR` 改位置。
 2. 環境變數：`FINMIND_TOKEN`（現有 sponsor token）。
 3. `python3 paper_runner.py probe` 印出期貨快照原始資料，找出小台近月與次月的 `futures_id`，
