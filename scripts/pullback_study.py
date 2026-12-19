@@ -4,7 +4,8 @@
     python3 scripts/pullback_study.py                 # v1
     python3 scripts/pullback_study.py --version v2    # v2，寫到 output/pullback_study_v2/
 讀：data/backfill/mtx_bars.parquet、trading_days.parquet、us_daily.parquet
-寫：output/pullback_study/summary.md、train_grid.csv（只有訓練段）、selected.csv（只有統計，沒有原始行情）
+寫：output/pullback_study/（v1）或 output/pullback_study_v2/（v2）的 summary.md、funnel.csv、train_grid.csv（只有訓練段）、selected.csv
+    （只有統計，沒有原始行情）
 
 程式一律把空方向的價格取負號，當成多方向處理（H=-low、L=-high），所以判斷都寫成做多。
 """
@@ -514,6 +515,7 @@ def main():
               md(G[G.n >= 10].groupby(["sess", "filt"]).agg(平均筆數=("n", "mean"), 平均每筆=("ev", "mean")).reset_index(), 2), ""]
     # 3. 停損分析（訓練段；固定照原文的 W=30、f=0.5，ext=是、k=0、方向多數，每個訊號分開，一天最多一次進場）
     Tt = apply_filter(T[(T.seg == "訓練") & (T.W == 30) & (T.f == 0.5) & T.ext], "多數", 0.0)
+    buf_txt = "10 點" if CFG["unit"] == "pts" else f"開盤價 × {CFG['buf']}%"
     if not Tt.empty:
         sa = Tt[Tt.exit.isin(["收盤", "決策樹"])].groupby(["sess", "sig", "exit", "stop"]).agg(
             筆數=("pts", "size"), 平均停損距離點=("risk", "mean"), 停損出場比例=("how", lambda x: (x == "停損").mean() * 100),
@@ -529,7 +531,7 @@ def main():
         lines += ["## 3. 停損分析（訓練段；W=30、f=0.5、ext=是、k=0、方向多數；只作描述）", "",
                   "停損方式比較（出場＝收盤或決策樹）：", "", md(sa, 2), "",
                   "停損該放多遠：進場後的不利幅度（點；不管停損，看到收盤）。「回到E前跌破Q」是最後有回到原極點 E 的進場，"
-                  "途中跌破回撤極值 Q 幾點；數字大代表結構停損（Q 外 10 點）會常被洗掉。", "", md(mae, 1), ""]
+                  f"途中跌破回撤極值 Q 幾點；數字大代表結構停損（Q 外 {buf_txt}）會常被洗掉。", "", md(mae, 1), ""]
     # 4. 選參數與判定
     lines += ["## 4. 選參數與判定（規格第 7 節）", ""]
     sel_rows = []
