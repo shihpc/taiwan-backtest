@@ -37,8 +37,8 @@ def test_friday_night_goes_to_monday():
 
 def test_near_month_by_volume():
     rows = [tick("2026-12-17 09:00:00", 100, 5, "202612"), tick("2026-12-17 09:00:30", 200, 50, "202701")]
-    b = bf.ticks_to_bars(rows, "2026-12-17", TD)
-    assert b.contract.iloc[0] == "202701" and b.close.iloc[0] == 200
+    b = bf.pick_near(bf.ticks_to_bars(rows, "2026-12-17", TD))
+    assert set(b.contract) == {"202701"} and b.close.iloc[0] == 200
 
 
 def test_validate_flags_and_daily_match():
@@ -54,7 +54,7 @@ def test_validate_flags_and_daily_match():
     rep = bf.validate(b, daily, TD)
     assert rep["ohlc_vs_daily"]["day"]["exact"] == 1
     assert rep["ohlc_vs_daily"]["night"]["exact"] == 1
-    assert rep["night_attribution_check"]["verdict"].startswith("次一交易日")
+    assert rep["night_attribution_check"]["verdict"].endswith("次一交易日")
     assert len(rep["jump_1min_gt3pct"]) == 1  # 夜盤 100->200 在同一 session 相鄰兩根，應被標出
 
 
@@ -86,6 +86,58 @@ def test_no_order_code():
     src = (Path(__file__).parent / "backfill_market_data.py").read_text().lower()
     for bad in ("place_order", "fubon", "shioaji", "send_order"):
         assert bad not in src
+
+
+def test_night_split_across_fetches_keeps_one_contract():
+    # 同一晚被兩次抓取切成兩半，且兩半各自的量最大合約不同：合併後只能留一個合約
+    a = bf.ticks_to_bars([tick("2026-12-17 23:00:00", 100, 10, "202612"), tick("2026-12-17 23:01:00", 300, 1, "202701")], "2026-12-17", TD)
+    b = bf.ticks_to_bars([tick("2026-12-18 01:00:00", 101, 2, "202612"), tick("2026-12-18 01:01:00", 301, 5, "202701")], "2026-12-18", TD)
+    m = bf.pick_near(pd.concat([a, b], ignore_index=True))
+    n = m[m.session == "night"]
+    assert set(n.contract) == {"202612"} and set(n.trade_date) == {"2026-12-18"} and len(n) == 2
+
+
+def test_0500_tick_kept_and_missing_timestamp_raises():
+    b = bf.ticks_to_bars([tick("2026-12-18 05:00:00", 105)], "2026-12-18", TD)
+    assert len(b) == 1 and b.session.iloc[0] == "night" and b.trade_date.iloc[0] == "2026-12-18"
+    try:
+        bf.ticks_to_bars([dict(date="2026-12-17", time="150000", contract_date="202612", price=1, volume=1)], "2026-12-17", TD)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("缺時間戳應停下")
+
+
+def test_norm_time_fractional():
+    assert bf.norm_time("08:45:00.123") == "08:45:00"
+    assert bf.norm_time("2026-12-17 08:45:00") == "08:45:00"
+    assert bf.norm_time("84500") == "08:45:00"
+
+
+def test_fetch_dates_adds_saturday():
+    d = bf.fetch_dates(["2026-12-17", "2026-12-18", "2026-12-21"])
+    assert "2026-12-19" in d and "2026-12-20" not in d
+
+
+def test_conflicting_duplicates_raise():
+    a = bf.ticks_to_bars([tick("2026-12-17 09:00:00", 100)], "2026-12-17", TD)
+    b = a.copy(); b["close"] = 999
+    try:
+        bf.pick_near(pd.concat([a, b]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("矛盾的重複列應停下")
+    assert len(bf.pick_near(pd.concat([a, a]))) == 1
+
+
+def test_roll_window():
+    days = ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19"]
+    rows = [tick("2026-11-16 09:00:00", 100, 1, "202611"), tick("2026-11-17 09:00:00", 100, 1, "202612"),
+            tick("2026-11-18 09:00:00", 100, 1, "202612"), tick("2026-11-19 09:00:00", 100, 1, "202612")]
+    b = pd.concat([bf.ticks_to_bars([r], r["date"][:10], days) for r in rows], ignore_index=True)
+    rep = bf.validate(bf.pick_near(b), None, days)
+    assert len(rep["rolls"]) == 1 and rep["rolls_outside_settlement_window"] == []  # 11/18 結算前一天換月屬正常
 
 
 def test_fetch_end_to_end(tmp=None):

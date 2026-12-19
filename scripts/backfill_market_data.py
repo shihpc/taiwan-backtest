@@ -17,7 +17,9 @@
 
 口徑：
 - 夜盤歸屬日＝期交所口徑「次一交易日」：D 日 15:00 起到 D+1 05:00 的夜盤，trade_date＝D 之後的下一個交易日。
-- 合約：每個 (trade_date, session) 取成交量最大的單月合約（排除含 "/" 的價差單），與既有 fetch_day_bars 同一套。
+- 合約：每個 (trade_date, session) 取「合併所有抓取日後」總成交量最大的單月合約（排除含 "/" 的價差單）。
+- 日盤含 13:45:00 收盤那一根、夜盤含 05:00:00；walkforward 帳冊收盤口徑是 13:44:59，比較時要注意。
+- tick 缺完整時間戳時直接停下，不猜日期。最近兩個交易日與 7 天內的日期不寫快取，下次重跑會再抓。
 - token 只放在 Authorization 標頭，不進網址；例外訊息只印類型，不印完整網址。
 """
 from __future__ import annotations
@@ -92,7 +94,7 @@ def chunks(start: dt.date, end: dt.date, days: int):
 def norm_time(s) -> str:
     s = str(s)
     if ":" in s:
-        return s[-8:] if len(s) > 8 else s[:8]
+        return s.split(" ")[-1][:8]
     s = s.split(".")[0].zfill(6)
     return f"{s[:2]}:{s[2:4]}:{s[4:6]}"
 
@@ -119,20 +121,21 @@ def ticks_to_bars(rows: list, fetch_date: str, tdays: list[str]) -> pd.DataFrame
     if df.empty:
         return pd.DataFrame()
     raw = df["date"].astype(str)
-    has_ts = raw.str.len() >= 19
+    if (raw.str.len() < 19).any():
+        # 沒有完整時間戳就無法判斷夜盤是哪一晚，寧可停下也不要猜（猜錯會整晚歸錯日）
+        raise ValueError(f"{fetch_date} 的 tick 缺少完整時間戳，無法判定夜盤歸屬，停止")
     t = df["time"].map(norm_time) if "time" in df.columns else raw.str.slice(11, 19)
-    cal = np.where(has_ts, raw.str.slice(0, 10), fetch_date)
-    df["cal"] = cal
+    df["cal"] = raw.str.slice(0, 10).values
     df["t"] = t.values
     df["ts"] = pd.to_datetime(df["cal"] + " " + df["t"])
     day = (df["t"] >= DAY_START) & (df["t"] <= DAY_END)
     eve = df["t"] >= NIGHT_START
-    morn = df["t"] < NIGHT_END
+    morn = df["t"] <= NIGHT_END
     df["session"] = np.where(day, "day", np.where(eve | morn, "night", "other"))
     df = df[df["session"] != "other"].copy()
     # 夜盤開始的曆日：15:00 之後＝當日；05:00 之前＝前一曆日
     start_cal = pd.to_datetime(df["cal"])
-    start_cal = start_cal.where(~(df["t"] < NIGHT_END), start_cal - pd.Timedelta(days=1))
+    start_cal = start_cal.where(~(df["t"] <= NIGHT_END), start_cal - pd.Timedelta(days=1))
     df["night_start"] = start_cal.dt.strftime("%Y-%m-%d")
     td = []
     for s, c, ns in zip(df["session"], df["cal"], df["night_start"]):
@@ -140,9 +143,9 @@ def ticks_to_bars(rows: list, fetch_date: str, tdays: list[str]) -> pd.DataFrame
     df["trade_date"] = td
     df = df.dropna(subset=["trade_date"])
     out = []
-    for (tdte, sess), g in df.groupby(["trade_date", "session"]):
-        near = g.groupby("contract_date")["volume"].sum().idxmax()
-        g = g[g["contract_date"] == near].sort_values("ts").set_index("ts")
+    # 每個單月合約都輸出；近月（量最大）留到所有日期合併後才挑，避免同一晚被兩次抓取各挑不同合約
+    for (tdte, sess, near), g in df.groupby(["trade_date", "session", "contract_date"]):
+        g = g.sort_values("ts").set_index("ts")
         px = g["price"].astype(float)
         b = px.resample("1min").ohlc()
         b["volume"] = g["volume"].astype(float).resample("1min").sum()
@@ -161,10 +164,38 @@ def trading_days(token, end: dt.date, getter=None) -> list[str]:
     return sorted(ds)
 
 
-def fetch_mtx_bars(token, tdays, getter=None, sleep=0.3):
+def fetch_dates(tdays: list[str]) -> list[str]:
+    """要抓的日期：每個交易日，加上「交易日後一天但不是交易日」的曆日（週六、連假首日），
+    才拿得到週五／假日前一晚 00:00~05:00 的夜盤（若 FinMind 依曆日切 tick）。"""
+    ts = set(tdays)
+    out = set(tdays)
+    for d in tdays:
+        nxt = str(dt.date.fromisoformat(d) + dt.timedelta(days=1))
+        if nxt not in ts:
+            out.add(nxt)
+    return sorted(out)
+
+
+def pick_near(allb: pd.DataFrame) -> pd.DataFrame:
+    """每個 (trade_date, session) 取總成交量最大的單月合約；同合約同分鐘若有互相矛盾的重複列就停下。"""
+    if allb.empty:
+        return allb
+    allb = allb.drop_duplicates()
+    dup = allb.duplicated(["trade_date", "session", "contract", "ts"], keep=False)
+    if dup.any():
+        raise ValueError(f"同合約同分鐘出現 {int(dup.sum())} 列不一致的 K 棒，請檢查 tick 是否重疊")
+    vol = allb.groupby(["trade_date", "session", "contract"])["volume"].sum().reset_index()
+    near = vol.sort_values("volume").drop_duplicates(["trade_date", "session"], keep="last")
+    return allb.merge(near[["trade_date", "session", "contract"]], on=["trade_date", "session", "contract"])
+
+
+def fetch_mtx_bars(token, tdays, getter=None, sleep=0.3, today=None):
     CACHE.mkdir(parents=True, exist_ok=True)
+    today = today or dt.date.today()
+    recent = set(tdays[-2:])   # 最近兩個交易日：夜盤可能還沒收完、資料可能還沒發布，不寫快取
     frames = []
-    for i, d in enumerate(tdays):
+    dates = fetch_dates(tdays)
+    for i, d in enumerate(dates):
         f = CACHE / f"{d}.parquet"
         if f.exists():
             if f.stat().st_size > 0:
@@ -172,19 +203,18 @@ def fetch_mtx_bars(token, tdays, getter=None, sleep=0.3):
             continue
         rows = api_get(dict(dataset="TaiwanFuturesTick", data_id="MTX", start_date=d), token, getter=getter)
         b = ticks_to_bars(rows, d, tdays)
-        if b.empty:
-            f.touch()
-        else:
-            b.to_parquet(f)
+        cacheable = d not in recent and (today - dt.date.fromisoformat(d)).days > 7
+        if not b.empty:
             frames.append(b)
+            if cacheable:
+                b.to_parquet(f)
+        elif cacheable:
+            f.touch()
         if i % 20 == 0:
-            print(f"  tick {d} ({i + 1}/{len(tdays)})")
+            print(f"  tick {d} ({i + 1}/{len(dates)})")
         time.sleep(sleep)
     allb = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    if not allb.empty:
-        # 同一 (trade_date, session, ts) 可能從相鄰兩天的 tick 各拿到一部分夜盤：合併時以成交量較大的合約為準、去重
-        allb = allb.sort_values(["trade_date", "session", "ts", "volume"]).drop_duplicates(["trade_date", "session", "ts"], keep="last")
-    return allb
+    return pick_near(allb)
 
 
 def fetch_range(dataset, data_ids, token, end, days=90, getter=None, start=START):
@@ -207,12 +237,21 @@ def fetch(getter=None):
     pd.DataFrame({"date": tdays}).to_parquet(OUT / "trading_days.parquet")
     jobs = [
         ("fut_daily", lambda: fetch_range("TaiwanFuturesDaily", ["MTX", "TX"], token, end, 60, getter)),
-        ("us_daily", lambda: fetch_range("USStockPrice", US_SYMBOLS, token, end, 400, getter, dt.date(2023, 6, 1))),
         ("fut_inst", lambda: fetch_range("TaiwanFuturesInstitutionalInvestors", ["TX", "MTX", "TMF"], token, end, 180, getter)),
         ("opt_inst", lambda: fetch_range("TaiwanOptionInstitutionalInvestors", ["TXO"], token, end, 180, getter)),
         ("large_traders", lambda: fetch_range("TaiwanFuturesOpenInterestLargeTraders", ["TX"], token, end, 180, getter)),
     ]
     status = {}
+    us_frames = []
+    for sym in US_SYMBOLS:
+        try:
+            us_frames.append(fetch_range("USStockPrice", [sym], token, end, 400, getter, dt.date(2023, 6, 1)))
+            status[f"us_{sym}"] = f"ok {len(us_frames[-1])} 列"
+        except Exception as e:  # noqa: BLE001
+            status[f"us_{sym}"] = f"失敗：{type(e).__name__}"
+    us_df = pd.concat(us_frames, ignore_index=True) if us_frames else pd.DataFrame()
+    if not us_df.empty:
+        us_df.to_parquet(OUT / "us_daily.parquet")
     for name, fn in jobs:
         try:
             df = fn()
@@ -269,7 +308,11 @@ def validate(bars: pd.DataFrame, daily: pd.DataFrame | None, tdays: list[str], o
         rolls.append(dict(date=d, from_=prev.contract, to=dayc.loc[d, "contract"], gap_pct=round((dayc.loc[d, "o"] / prev.c - 1) * 100, 2)))
     rep["rolls"] = rolls
     sets = {str(third_wed(int(d[:4]), int(d[5:7]))) for d in tdays}
-    rep["rolls_not_after_settlement"] = [x["date"] for x in rolls if not any(s < x["date"] <= str(dt.date.fromisoformat(s) + dt.timedelta(days=7)) for s in sets)]
+    # 依量挑近月，通常在結算日前幾天到結算日後一天換月；結算日遇假日順延，所以窗口取結算日前 7 天到後 4 天
+    def near_settle(d):
+        dd = dt.date.fromisoformat(d)
+        return any(-4 <= (dt.date.fromisoformat(s) - dd).days <= 7 for s in sets)
+    rep["rolls_outside_settlement_window"] = [x["date"] for x in rolls if not near_settle(x["date"])]
     # 對日資料：日盤與夜盤 OHLC
     if daily is not None and not daily.empty:
         dd = daily[daily["futures_id"] == "MTX"].copy()
@@ -294,9 +337,12 @@ def validate(bars: pd.DataFrame, daily: pd.DataFrame | None, tdays: list[str], o
         nt["trade_date"] = nt["trade_date"].map(prev)
         m2 = nt.merge(dd, left_on=["trade_date", "session", "contract"], right_on=["date", "session", "contract_date"], how="inner")
         exact2 = int(((m2.o == m2.open) & (m2.c == m2.close)).sum())
-        exact1 = int(((m[m.session == "night"].o == m[m.session == "night"].open) & (m[m.session == "night"].c == m[m.session == "night"].close)).sum())
+        mn = m[m.session == "night"]
+        exact1 = int(((mn.o == mn.open) & (mn.c == mn.close)).sum())
         rep["night_attribution_check"] = dict(next_trading_day_exact=exact1, prev_trading_day_exact=exact2,
-                                              verdict=("無夜盤可比對" if exact1 == exact2 == 0 else "次一交易日口徑正確" if exact1 > exact2 else "疑似歸屬日錯一天，請勿使用夜盤資料"))
+                                              verdict=("無夜盤可比對" if exact1 == exact2 == 0 else
+                                                       "與 FinMind 日資料口徑一致：次一交易日" if exact1 > exact2 else
+                                                       "與 FinMind 日資料不一致（較像前一交易日），夜盤資料先不要用"))
     # 和既有 all_bars.parquet 的日盤重疊比對
     if old_day is not None and not old_day.empty:
         o = old_day.reset_index()[["ts", "close"]].rename(columns={"close": "old"})
@@ -307,9 +353,14 @@ def validate(bars: pd.DataFrame, daily: pd.DataFrame | None, tdays: list[str], o
     if us is not None and not us.empty:
         u = us.sort_values(["stock_id", "date"]).copy()
         u["ret"] = u.groupby("stock_id")["Close"].pct_change()
-        rep["us"] = {s: dict(n=int(len(g)), first=str(g.date.min()), last=str(g.date.max()),
-                             big_moves_gt25pct=g.loc[g.ret.abs() > 0.25, "date"].astype(str).tolist())
-                     for s, g in u.groupby("stock_id")}
+        def us_check(g):
+            d = pd.to_datetime(g.date)
+            gaps = d.diff().dt.days
+            return dict(n=int(len(g)), first=str(g.date.min()), last=str(g.date.max()),
+                        big_moves_gt25pct=g.loc[g.ret.abs() > 0.25, "date"].astype(str).tolist(),
+                        dup_dates=int(g.date.duplicated().sum()), bad_close=int((g.Close.isna() | (g.Close <= 0)).sum()),
+                        gaps_gt5days=g.loc[gaps > 5, "date"].astype(str).tolist())
+        rep["us"] = {s: us_check(g) for s, g in u.groupby("stock_id")}
     return rep
 
 
@@ -323,7 +374,7 @@ def write_report(rep: dict):
         lines += [f"- 交易日 {rep['trading_days']} 天；有日盤 1 分 K {rep['days_with_day_bars']} 天、有夜盤 {rep['days_with_night_bars']} 天",
                   f"- 日盤缺漏 {len(rep['missing_day_session'])} 天；日盤少於 280 根 {len(rep['short_day_session'])} 天；夜盤每晚中位數 {rep['night_bar_count_median']} 根、少於 700 根 {len(rep['short_night_session'])} 晚",
                   f"- 異常：高低顛倒或非正價 {rep['bad_ohlc']} 根；1 分鐘漲跌超過 3% {len(rep['jump_1min_gt3pct'])} 根；重複時間 {rep['dup_ts']} 根",
-                  f"- 換月 {len(rep['rolls'])} 次，不在結算日後一週內的 {len(rep['rolls_not_after_settlement'])} 次"]
+                  f"- 換月 {len(rep['rolls'])} 次，不在結算日前 7 天到後 4 天內的 {len(rep['rolls_outside_settlement_window'])} 次"]
         for s, v in rep.get("ohlc_vs_daily", {}).items():
             lines.append(f"- {s} OHLC 對期交所日資料：{v['matched_rows']}/{v['n']} 天對得到，完全一致 {v['exact']}、差 2 點內 {v['within_2pts']}，最大差 {v['max_diff']}")
         if "night_attribution_check" in rep:
@@ -333,7 +384,7 @@ def write_report(rep: dict):
             v = rep["vs_all_bars"]
             lines.append(f"- 對既有 all_bars.parquet 日盤：重疊 {v['overlap_minutes']} 分鐘，收盤相同 {v['same_close']}、差 2 點內 {v['within_2pts']}")
         for s, v in rep.get("us", {}).items():
-            lines.append(f"- {s}：{v['n']} 天（{v['first']} ~ {v['last']}），單日超過 25% {len(v['big_moves_gt25pct'])} 天")
+            lines.append(f"- {s}：{v['n']} 天（{v['first']} ~ {v['last']}），單日超過 25% {len(v['big_moves_gt25pct'])} 天、重複日 {v['dup_dates']}、壞價 {v['bad_close']}、超過 5 天空檔 {len(v['gaps_gt5days'])} 處")
     (REPORT / "report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
