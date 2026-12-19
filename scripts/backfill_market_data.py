@@ -137,9 +137,11 @@ def ticks_to_bars(rows: list, fetch_date: str, tdays: list[str]) -> pd.DataFrame
     start_cal = pd.to_datetime(df["cal"])
     start_cal = start_cal.where(~(df["t"] <= NIGHT_END), start_cal - pd.Timedelta(days=1))
     df["night_start"] = start_cal.dt.strftime("%Y-%m-%d")
+    tset = set(tdays)
     td = []
     for s, c, ns in zip(df["session"], df["cal"], df["night_start"]):
-        td.append(c if s == "day" else next_trading_day(ns, tdays))
+        # 日盤只收交易日；非交易日出現的日盤 tick 直接丟掉
+        td.append((c if c in tset else None) if s == "day" else next_trading_day(ns, tdays))
     df["trade_date"] = td
     df = df.dropna(subset=["trade_date"])
     out = []

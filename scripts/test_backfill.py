@@ -158,6 +158,8 @@ def test_fetch_end_to_end(tmp=None):
                            open=100, max=101, min=100, close=101) for d in TD if params["start_date"] <= d <= params["end_date"]])
         if params["dataset"] == "TaiwanFuturesTick":
             d = params["start_date"]
+            if d not in TD:
+                return R([])  # 週六只會有凌晨夜盤，這裡模擬沒有
             return R([tick(f"{d} 08:45:00", 100), tick(f"{d} 13:44:00", 101)])
         return R([])
 
