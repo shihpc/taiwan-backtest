@@ -28,6 +28,29 @@ def up_path():
 
 def test_spec_hash():
     ps.check_spec()
+    ps.set_version("v2")
+    try:
+        ps.check_spec()
+    finally:
+        ps.set_version("v1")
+
+
+def test_v2_units_scale_with_price():
+    ps.set_version("v2")
+    try:
+        f, fix, buf = ps.units(44000.0)
+        assert abs(f - 198) < 1e-9 and abs(fix - 118.8) < 1e-9 and abs(buf - 8.8) < 1e-9
+        f2, _, _ = ps.units(20000.0)
+        assert abs(f2 - 90) < 1e-9
+        # 價位 20,000 時，間距 150 點（> 0.45% = 90 點）也算達標；v1 的 200 點則不達標
+        s = sess_from([x * 0.5 + 5000 for x in up_path()])
+        s["floor"], s["fix"], s["buf"] = ps.units(float(s["o"][0]))
+        assert ps.entry(s, 30, 0.5, True, "a25")["ent"] is not None
+        x = ps.exit_sim(s, 1, ps.entry(s, 30, 0.5, True, "a25")["ent"], ps.STOPS[1], "收盤")
+        assert abs(x["risk"] - s["fix"]) < 1e-9 and ps.STOPS[1] == "固定0.27%"
+    finally:
+        ps.set_version("v1")
+    assert ps.STOPS[1] == "固定120" and ps.units(44000.0) == (200.0, 120.0, 10.0)
 
 
 def test_offsets():
@@ -146,6 +169,13 @@ def test_main_smoke():
         assert "## 4. 選參數與判定" in txt and "### 日盤" in txt and "### 夜盤" in txt, txt[-2000:]
         g = pd.read_csv(tmp / "o" / "train_grid.csv")
         assert set(g.sess) <= {"day", "night"} and len(g)
+        r2 = subprocess.run([sys.executable, str(Path(ps.__file__)), "--version", "v2", "--data", str(tmp), "--out", str(tmp / "o2")],
+                            capture_output=True, text=True)
+        assert r2.returncode == 0, r2.stderr[-3000:]
+        t2 = (tmp / "o2" / "summary.md").read_text()
+        assert "（v2）" in t2 and "0.45%" in t2 and "### 日盤" in t2, t2[:500]
+        g2 = pd.read_csv(tmp / "o2" / "train_grid.csv")
+        assert "固定0.27%" in set(g2.stop) and "固定120" not in set(g2.stop)
 
 
 if __name__ == "__main__":

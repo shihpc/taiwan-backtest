@@ -93,6 +93,7 @@
   只輸出統計到 `output/swing_study/`；判定規則寫死在程式裡；離線測試 `python3 scripts/test_swing_study.py`。
   `pullback_study.py`（2026-12-19 新增）：早盤間距＋回撤再進場（使用者原文策略）日夜盤研究，照 `docs/PULLBACK_STUDY_SPEC.md`（核對 sha256）讀 `data/backfill/`，
   只輸出統計到 `output/pullback_study/`；選參數只用訓練段、判定規則寫死；離線測試 `python3 scripts/test_pullback_study.py`。
+  `--version v2`（2026-12-20）照 `docs/PULLBACK_STUDY_V2_SPEC.md`：只把間距下限／固定停損／結構緩衝改成開盤價的 0.45%／0.27%／0.02%，輸出到 `output/pullback_study_v2/`；預設 v1 結果不變。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
 - `audit/`：2026-09-05 獨立稽核——`AUDIT-REPORT.md`（報告）、`engine.py`（獨立重現引擎）、
   `run_*.py`、`research_spec.md`（事前判準）、`tests_audit.py`（離線回歸測試）、`out/`（稽核產出）。
