@@ -90,7 +90,6 @@ def test_load_days_excludes_1345_and_short_days():
 
 
 def test_range_window_excludes_today():
-    import pandas as pd
     td = tdays(22)
     b = mk_bars(td)
     b.loc[b.trade_date == td[20], "high"] += 1000  # 第 20 天自己很大，不應進到自己的 20 日平均
@@ -107,17 +106,19 @@ def us_df(rows):
 
 
 def test_adr_strictly_before_and_calendar():
-    u = us_df([("TSM", "2026-08-19", 100), ("TSM", "2026-08-20", 102), ("TSM", "2026-08-21", 90),
-               ("^GSPC", "2026-08-19", 1), ("^GSPC", "2026-08-20", 1), ("^GSPC", "2026-08-21", 1)])
-    t, cal = ft.us_table(u)
-    a, ad, issue = ft.adr_for(t, cal, "2026-08-21")  # D 當天的美股收盤不能用
-    assert ad == "2026-08-20" and abs(a - 2.0) < 1e-9 and issue is None
-    # TSM 缺 8/20 → 不能退回用 8/19
-    u2 = us_df([("TSM", "2026-08-18", 100), ("TSM", "2026-08-19", 101), ("^GSPC", "2026-08-18", 1),
-                ("^GSPC", "2026-08-19", 1), ("^GSPC", "2026-08-20", 1)])
-    t2, cal2 = ft.us_table(u2)
-    a, ad, issue = ft.adr_for(t2, cal2, "2026-08-21")
-    assert issue and a != a
+    # 2026-09-08（週二）前最後美股交易日是 9/4（9/7 勞動節休市），再前一天是 9/3
+    u = us_df([("TSM", "2026-09-03", 100), ("TSM", "2026-09-04", 102), ("TSM", "2026-09-08", 90)])
+    t = ft.us_table(u)
+    a, ad, issue = ft.adr_for(t, "2026-09-08")  # D 當天的美股收盤不能用
+    assert ad == "2026-09-04" and abs(a - 2.0) < 1e-9 and issue is None, (a, ad, issue)
+    # 資料源整批缺 9/4（TSM 和任何同源日曆都缺）→ 不能退回用 9/3
+    t2 = ft.us_table(us_df([("TSM", "2026-09-02", 100), ("TSM", "2026-09-03", 101)]))
+    a, ad, issue = ft.adr_for(t2, "2026-09-08")
+    assert issue and "2026-09-04" in issue
+    # 中間缺 9/3 → 9/4 的報酬會跨兩天，不評估
+    t3 = ft.us_table(us_df([("TSM", "2026-09-02", 100), ("TSM", "2026-09-04", 101)]))
+    a, ad, issue = ft.adr_for(t3, "2026-09-08")
+    assert issue and "2026-09-03" in issue
 
 
 def test_us_table_rejects_dup_and_nan():
@@ -134,47 +135,112 @@ def test_mdd_from_zero_and_verdict_unrounded():
     t = pd.DataFrame(dict(entry=[10000.0] * 3, gross_pts=[-97.5, -97.5, 30.0]))  # 扣 5 點後 -1.025%,-1.025%,+0.25%
     s = ft.stats(t, 5)
     assert abs(s["mdd_pct"] - 2.05) < 1e-9, s["mdd_pct"]
-    t = pd.DataFrame(dict(entry=[10000.0], gross_pts=[5.04]))  # 每筆 +0.00004%，四捨五入會變 0
+    t = pd.DataFrame(dict(entry=[10000.0], gross_pts=[5.04]))  # 每筆 +0.0004%，四捨五入到 3 位會變 0
     assert ft.verdict(ft.stats(t, 5), ft.stats(t, 10))["5 點成本每筆期望值 > 0"]
+
+
+def test_window_missing_days():
+    td = tdays(30)
+    # 缺 1 天：照樣算（用其餘 19 天）；缺 3 天：不評估
+    d1, sk1 = ft.load_days(mk_bars([d for d in td if d != td[10]]), td)
+    x = [d for d in d1 if d["date"] == td[25]][0]
+    assert x["avg_range20"] == x["avg_range20"] and x["range_issue"] is None
+    d3, _ = ft.load_days(mk_bars([d for d in td if d not in (td[10], td[11], td[12])]), td)
+    x = [d for d in d3 if d["date"] == td[25]][0]
+    assert x["avg_range20"] != x["avg_range20"] and "缺 3 天" in x["range_issue"]
+    x = [d for d in d3 if d["date"] == td[29]][0]  # 視窗 td[9..28] 仍缺 3 天
+    assert x["range_issue"]
+
+
+def test_missing_0845_and_partial_day():
+    td = tdays(23)
+    b = mk_bars(td)
+    b = b[~((b.trade_date == td[21]) & (b.ts.dt.strftime("%H:%M") == "08:45"))]   # 缺 08:45
+    b = b[~((b.trade_date == td[22]) & (b.ts.dt.strftime("%H:%M") >= "13:00"))]   # 只到 12:59
+    days, _ = ft.load_days(b, td)
+    d21 = [d for d in days if d["date"] == td[21]][0]
+    d22 = [d for d in days if d["date"] == td[22]][0]
+    assert d21["own_issue"] and "08:45" in d21["own_issue"]
+    assert d22["prev_close"] == 10000 and d22["prev_issue"] is None  # 缺 08:45 的那天仍可當前收
+    assert d22["own_issue"] and "13:44" in d22["own_issue"]
+
+
+def test_dates_must_be_in_trading_days():
+    td = tdays(5)
+    try:
+        ft.load_days(mk_bars(td), td[:2] + td[3:])
+    except SystemExit:
+        return
+    raise AssertionError("K 棒日期不在交易日曆時應該停下")
+
+
+def build_case(td, adr_by_idx, opens, contracts=None):
+    """依 td 造一組 K 棒與 TSM：第 i 天的 ADR＝adr_by_idx[i]，開盤＝opens[i]（其他天 10000）。"""
+    import pandas as pd
+    b = mk_bars(td)
+    for i, px in opens.items():
+        m = (b.trade_date == td[i]) & (b.ts.dt.strftime("%H:%M") == "08:45")
+        b.loc[m, "open"] = px
+        b.loc[m, "high"] = max(px, 10010)
+        b.loc[m, "low"] = min(px, 9990)
+    for i, c in (contracts or {}).items():
+        b.loc[b.trade_date == td[i], "contract"] = c
+    # 每個台股日 D 的前一個美股交易日報酬
+    closes, rows, px = {}, [], 100.0
+    need = sorted({ft.us_sessions(d, 2)[k] for d in td for k in (0, 1)})
+    first = need[0]
+    closes[first] = px
+    rev = {ft.us_sessions(td[i], 1)[0]: v for i, v in adr_by_idx.items()}
+    for d in need[1:]:
+        px = px * (1 + rev.get(d, 0.0) / 100)
+        closes[d] = px
+    us = us_df([("TSM", d, c) for d, c in closes.items()])
+    return b, us
 
 
 def test_entry_and_exit_tree():
     td = tdays(26)
-    days, _ = ft.load_days(mk_bars(td), td)
+    b, us = build_case(td, {21: -1.5, 22: -1.5, 23: 2.5, 24: 4.5, 25: 0.8},
+                       {21: 10000, 22: 9950, 23: 10000, 24: 10000, 25: 10000}, contracts={24: "202610", 25: "202610"})
+    days, _ = ft.load_days(b, td)
     for d in days:
         d["or30r"] = 0.1  # 都不是大震盪日
-    # 調整第 21~25 天開盤做出不同跳空
-    def setopen(i, px):
-        d = [x for x in days if x["date"] == td[i]][0]
-        d["o"] = d["o"].copy(); d["o"][0] = px
-    setopen(21, 10000)          # ADR -1.5%、跳空 0 → 占比 0 → 進場（做多）
-    setopen(22, 9950)           # ADR -1.5%、跳空 -0.5% → 占比 0.333 → 不做
-    setopen(23, 10000)          # ADR +2.5% → 進場（做空），ADR<4 且非大震盪 → 09:15 後取消停利
-    setopen(24, 10000)          # ADR +4.5% → 進場，保留停利
-    setopen(25, 10000)          # ADR +0.8% → 不做
-    import pandas as pd
-    cal_days = {21: -1.5, 22: -1.5, 23: 2.5, 24: 4.5, 25: 0.8}
-    rows = []
-    px = 100.0
-    for i in range(18, 26):
-        prev_us = (pd.Timestamp(td[i]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-        rows.append(("TSM", prev_us, None)); rows.append(("^GSPC", prev_us, 1))
-    us_rows = []
-    for k, (sid, d, c) in enumerate(rows):
-        us_rows.append((sid, d, c))
-    # 依序給 TSM 收盤，讓每個 D 的前一美股日報酬等於設定值
-    tsm = [r for r in us_rows if r[0] == "TSM"]
-    closes = [100.0]
-    for i in range(19, 26):
-        closes.append(closes[-1] * (1 + cal_days.get(i, 0.0) / 100))
-    fixed = [("TSM", tsm[j][1], closes[j]) for j in range(len(tsm))] + [r for r in us_rows if r[0] == "^GSPC"]
-    t, cal = ft.us_table(us_df(fixed))
-    tree = ft.evaluate(days, t, cal, td[21], td[25], "tree")
+    t = ft.us_table(us)
+    tree = ft.evaluate(days, t, td[21], td[25], "tree")
+    # 21：ADR -1.5、跳空 0 → 占比 0 → 進場；22：跳空 -0.5% → 占比 0.333 → 不做；23、24 進場；25：|ADR|<1 不做
     assert list(tree.date) == [td[21], td[23], td[24]], list(tree.date)
     assert list(tree.side) == [1, -1, -1]
-    assert list(tree.keep_target) == [False, False, True]
-    simple = ft.evaluate(days, t, cal, td[21], td[25], "simple")
+    assert list(tree.keep_target) == [False, False, True]   # 只有 |ADR|≥4 保留停利
+    assert list(tree.roll_day) == [False, False, True]
+    simple = ft.evaluate(days, t, td[21], td[25], "simple")
     assert list(simple.date) == [td[23], td[24]] and simple.keep_target.all()
+    for d in days:
+        d["or30r"] = 1.0  # 大震盪日 → 都保留停利
+    assert ft.evaluate(days, t, td[21], td[25], "tree").keep_target.all()
+
+
+def test_main_smoke(tmp=None):
+    """用暫存目錄跑 main：對照模式要標「不是最終測試」；正式結果已存在時不覆寫。"""
+    import json, subprocess, tempfile
+    import pandas as pd
+    td = tdays(26)
+    b, us = build_case(td, {23: 2.5}, {23: 10000})
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmpd = Path(tmpd)
+        b.to_parquet(tmpd / "mtx_bars.parquet")
+        us.to_parquet(tmpd / "us_daily.parquet")
+        pd.DataFrame({"date": td}).to_parquet(tmpd / "trading_days.parquet")
+        rp = tmpd / "report.json"
+        rp.write_text(json.dumps({"generated_at": "x", "bad_ohlc": 0, "dup_ts": 0, "missing_day_session": [td[3]],
+                                  "jump_1min_gt3pct": [[td[23], "day", td[23] + " 09:00:00"]],
+                                  "rolls_outside_settlement_window": [], "short_day_session": {},
+                                  "us": {"TSM": {"last": td[-1], "dup_dates": 0, "bad_close": 0, "gaps_gt5days": []}}}))
+        script = str(Path(ft.__file__))
+        r = subprocess.run([sys.executable, script, "--start", td[21], "--end", td[25], "--data", str(tmpd),
+                            "--out", str(tmpd / "o"), "--report", str(rp)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert "不是最終測試" in r.stdout and f"{td[23]} day {td[23]} 09:00:00（有交易）" in r.stdout, r.stdout
+        assert (tmpd / "o" / f"summary_{td[21]}_{td[25]}.md").exists()
 
 
 if __name__ == "__main__":

@@ -12,9 +12,11 @@
 資料完整性處理（不改規則，只是不拿不對的資料去算）：
 - 前一個有資料的日盤若不是「前一交易日」，前收無法照規格取得 → 該日不評估、列在 summary。
 - 前 20 個交易日缺資料超過 2 天 → 大震盪日無法判定 → 該日不評估。缺 1~2 天時用其餘天數平均。
-- ADR 日期必須是 D 前最後一個美股交易日（以 ^GSPC 的日期為美股日曆），且前一筆 TSM 收盤是再前一個美股交易日；
-  否則該日不評估。TSM 收盤有缺值或同日重複就停下。
-- 日盤少於 200 根（研究口徑）、或沒有 08:45 那根的日子不評估。
+- ADR 日期必須是 D 前最後一個美股交易日（用下面寫死的 NYSE 休市表判斷，不依賴同一份資料），且前一筆 TSM 收盤是
+  再前一個美股交易日；否則該日不評估（遇到臨時休市也會被列為不評估，寧可少算一天也不用跨日報酬）。
+  TSM 收盤有缺值或同日重複就停下。
+- 日盤少於 200 根（研究口徑）的日子不評估、也不當前收。
+- 沒有 08:45 那根、或最後一根不是 13:44 的日子不評估，但前收照規格取 13:44（含）以前最後一根。
 """
 from __future__ import annotations
 
@@ -36,6 +38,20 @@ REPORT = ROOT / "output" / "backfill" / "report.json"
 BIG_Q = 0.5629          # 大震盪日門檻（訓練段 70 分位，凍結）
 STOP = 0.01
 FINAL_START = "2026-08-21"
+# NYSE 全日休市（含週六節日提前到週五、週日節日延到週一，以及 2025-01-09 卡特國葬）
+NYSE_HOLIDAYS = {
+    "2023-01-02", "2023-01-16", "2023-02-20", "2023-04-07", "2023-05-29", "2023-06-19", "2023-07-04", "2023-09-04",
+    "2023-11-23", "2023-12-25",
+    "2024-01-01", "2024-01-15", "2024-02-19", "2024-03-29", "2024-05-27", "2024-06-19", "2024-07-04", "2024-09-02",
+    "2024-11-28", "2024-12-25",
+    "2025-01-01", "2025-01-09", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26", "2025-06-19", "2025-07-04",
+    "2025-09-01", "2025-11-27", "2025-12-25",
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19", "2026-07-03", "2026-09-07",
+    "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06",
+    "2027-11-25", "2027-12-24",
+}
+CAL_END = "2027-12-31"
 OPEN_END = "9999-12-31"
 
 
@@ -66,12 +82,19 @@ def load_days(bars: pd.DataFrame, tdays: list[str]) -> tuple[list[dict], dict]:
         if len(g) < 200:
             skipped[d] = f"日盤只有 {len(g)} 根（少於 200 根）"
             continue
+        bad = []
         if g.hm.iloc[0] != "08:45":
-            skipped[d] = f"沒有 08:45 那根（第一根 {g.hm.iloc[0]}）"
-            continue
+            bad.append(f"沒有 08:45 那根（第一根 {g.hm.iloc[0]}）")
+        if g.hm.iloc[-1] != "13:44":
+            bad.append(f"最後一根是 {g.hm.iloc[-1]}，不是 13:44")
         good[d] = dict(date=d, hm=g.hm.values, o=g.open.values.astype(float), h=g.high.values.astype(float),
                        l=g.low.values.astype(float), c=g.close.values.astype(float),
-                       contract=str(g["contract"].iloc[0]) if "contract" in g else "")
+                       contract=str(g["contract"].iloc[0]) if "contract" in g else "", own_issue="；".join(bad) or None)
+    if len(set(tdays)) != len(tdays):
+        sys.exit("trading_days 有重複日期，停止")
+    extra = sorted((set(good) | set(skipped)) - set(tdays))
+    if extra:
+        sys.exit(f"有 K 棒的日子不在 trading_days 裡：{extra[:5]}，停止（否則前收會接錯）")
     lo, hi = (min(good), max(good)) if good else ("", "")
     for d in tdays:
         if d not in good and d not in skipped and lo <= d <= hi:
@@ -97,7 +120,20 @@ def load_days(bars: pd.DataFrame, tdays: list[str]) -> tuple[list[dict], dict]:
     return days, skipped
 
 
-def us_table(us: pd.DataFrame) -> tuple[pd.DataFrame, list | None]:
+def us_sessions(before: str, n: int = 2) -> list[str]:
+    """D 之前最後 n 個美股交易日（新到舊），依平日扣掉 NYSE 休市表。"""
+    if before > CAL_END:
+        sys.exit(f"{before} 超出寫死的 NYSE 休市表範圍（到 {CAL_END}），請先補休市表")
+    out, x = [], pd.Timestamp(before)
+    while len(out) < n:
+        x -= pd.Timedelta(days=1)
+        s = x.strftime("%Y-%m-%d")
+        if x.weekday() < 5 and s not in NYSE_HOLIDAYS:
+            out.append(s)
+    return out
+
+
+def us_table(us: pd.DataFrame) -> pd.DataFrame:
     """TSM 每個美股交易日的收盤對收盤報酬；附上前一筆日期，供檢查報酬沒有跨過缺日。"""
     u = us.copy()
     u["date"] = ymd(u["date"]).values
@@ -111,24 +147,20 @@ def us_table(us: pd.DataFrame) -> tuple[pd.DataFrame, list | None]:
     t = t[["date", "Close"]].reset_index(drop=True)
     t["prev_date"] = t.date.shift(1)
     t["ret"] = t.Close / t.Close.shift(1) * 100 - 100
-    cal = sorted(set(u.loc[u.stock_id == "^GSPC", "date"])) or None
-    return t, cal
+    return t
 
 
-def adr_for(t: pd.DataFrame, cal: list | None, d: str) -> tuple[float, str | None, str | None]:
+def adr_for(t: pd.DataFrame, d: str) -> tuple[float, str | None, str | None]:
     """回傳 (ADR%, ADR 日期, 問題)。ADR＝D 前最後一個美股交易日的 TSM 收盤對收盤。"""
+    last2 = us_sessions(d, 2)
     prev = t[t.date < d]
     if len(prev) < 2:
         return np.nan, None, "TSM 資料不足"
     r = prev.iloc[-1]
-    if cal is not None:
-        c = [x for x in cal if x < d]
-        if not c or c[-1] != r.date:
-            return np.nan, r.date, f"TSM 最後一筆 {r.date} 不是 D 前最後美股交易日 {c[-1] if c else '?'}"
-        if len(c) < 2 or c[-2] != r.prev_date:
-            return np.nan, r.date, f"TSM {r.date} 的前一筆是 {r.prev_date}，中間缺美股交易日"
-    elif (pd.Timestamp(d) - pd.Timestamp(r.date)).days > 5:
-        return np.nan, r.date, f"TSM 最後一筆 {r.date} 離 D 超過 5 天"
+    if r.date != last2[0]:
+        return np.nan, r.date, f"沒有 {last2[0]}（D 前最後美股交易日）的 TSM 收盤，最後一筆是 {r.date}"
+    if r.prev_date != last2[1]:
+        return float(r.ret), r.date, f"TSM {r.date} 的前一筆是 {r.prev_date}，缺 {last2[1]}，報酬會跨兩天"
     return float(r.ret), r.date, None
 
 
@@ -150,17 +182,17 @@ def run_unit(d, side, phase2_keep_target):
     return side * (c[-1] - ep), "收盤", hm[-1]
 
 
-def evaluate(days, us_t, cal, start, end, rule, skipped=None):
+def evaluate(days, us_t, start, end, rule, skipped=None):
     """rule＝tree（凍結入場樹＋出場樹）或 simple（|ADR|≥2%、停損／回補前收／收盤）。"""
     rows = []
     for d in days:
         if not (start <= d["date"] <= end):
             continue
-        a, adate, issue = adr_for(us_t, cal, d["date"])
-        issue = issue or d["prev_issue"] or d["range_issue"]
+        a, adate, issue = adr_for(us_t, d["date"])
+        issue = issue or d["prev_issue"] or d["range_issue"] or d["own_issue"]
         if issue:
             if skipped is not None:
-                skipped[d["date"]] = issue
+                skipped[d["date"]] = issue + (f"［ADR {a:+.2f}%{'，|ADR|≥1% 可能本來會進場' if abs(a) >= 1 else ''}］" if a == a else "")
             continue
         gap = (d["o"][0] / d["prev_close"] - 1) * 100
         gratio = gap * np.sign(a) / abs(a) if a != 0 else np.nan
@@ -229,10 +261,13 @@ def anomalies(trade_dates: set, excluded: dict, p: Path) -> list[str]:
     out = [f"報告產生時間：{r.get('generated_at')}"]
     if r.get("fatal"):
         out.append(f"補資料報告的致命錯誤：{r['fatal']}")
+        return out
     out.append(f"高低顛倒或非正價 {r.get('bad_ohlc')} 根；重複時間 {r.get('dup_ts')} 根")
-    miss = r.get("missing_day_session", [])
-    if miss:
-        out.append(f"缺日盤 {len(miss)} 天：{miss[:20]}")
+    for d in r.get("missing_day_session", []):
+        out.append(f"缺日盤：{d}{hit(d)}")
+    v = r.get("vs_all_bars")
+    if v:
+        out.append(f"日盤和舊 all_bars 重疊 {v.get('overlap_minutes')} 分鐘，收盤相同 {v.get('same_close')}、差 2 點內 {v.get('within_2pts')}")
     jumps = r.get("jump_1min_gt3pct", [])
     if len(jumps) >= 50:
         out.append("1 分鐘漲跌超過 3% 的清單被截在 50 筆，可能還有更多")
@@ -250,7 +285,8 @@ def anomalies(trade_dates: set, excluded: dict, p: Path) -> list[str]:
             out.append(f"{sess} 盤有 {v['n'] - v['matched_rows']} 天對不到官方日資料的合約")
         if v.get("max_diff"):
             note = "（規則只用日盤）" if sess == "night" else ""
-            out.append(f"{sess} 盤 OHLC 和官方日資料最大差 {v['max_diff']} 點：{v.get('worst')}{note}")
+            worst = [f"{x[0]}{hit(x[0]) if sess == 'day' else ''} 差 {x[-1]}" for x in v.get("worst", [])]
+            out.append(f"{sess} 盤 OHLC 和官方日資料最大差 {v['max_diff']} 點：{worst}{note}")
     for sym, v in r.get("us", {}).items():
         for d in v.get("big_moves_gt25pct", []):
             out.append(f"{sym} 單日漲跌超過 25%：{d}" + ("（規則只用 TSM）" if sym != "TSM" else ""))
@@ -271,7 +307,8 @@ def main():
     a = ap.parse_args()
     check_spec()
     bf, out_dir = Path(a.data), Path(a.out)
-    official = (a.start == FINAL_START and a.end == OPEN_END and bf.resolve() == BF.resolve())
+    official = (a.start == FINAL_START and a.end == OPEN_END and bf.resolve() == BF.resolve()
+                and Path(a.report).resolve() == REPORT.resolve())
     if official and (out_dir / "summary.md").exists() and not a.overwrite:
         sys.exit(f"{out_dir / 'summary.md'} 已有正式結果，不覆寫；確定要重跑請加 --overwrite")
     files = {n: bf / n for n in ("mtx_bars.parquet", "us_daily.parquet", "trading_days.parquet")}
@@ -284,11 +321,11 @@ def main():
     days, excluded = load_days(bars, tdays)
     if not days:
         sys.exit("沒有可用的日盤資料")
-    us_t, cal = us_table(us)
+    us_t = us_table(us)
     res = {}
     for k in ("tree", "simple"):
         sk: dict = {}
-        res[k] = evaluate(days, us_t, cal, a.start, a.end, k, sk)
+        res[k] = evaluate(days, us_t, a.start, a.end, k, sk)
         if k == "tree":
             excluded.update(sk)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -301,8 +338,12 @@ def main():
     ex_win = {d: v for d, v in excluded.items() if a.start <= d <= end}
     lines = [f"# 回吐策略{'最終樣本外測試' if official else '重現對照（不是最終測試）'}", "",
              f"期間：{a.start} ~ {end}；交易日 {len(in_win)} 天，其中不評估 {len(ex_win)} 天；規格 sha256 已核對",
-             f"資料：K 棒最後一天 {last}；TSM 最後一天 {us_t.date.iloc[-1]}；美股日曆{'用 ^GSPC' if cal else '沒有 ^GSPC，改用 5 天上限'}"]
+             f"資料：K 棒最後一天 {last}；TSM 最後一天 {us_t.date.iloc[-1]}；美股日曆用程式內 NYSE 休市表",
+             f"程式：final_test.py sha256 {sha(Path(__file__))[:16]}"]
     lines += [f"- {n} sha256 {sha(f)[:16]}" for n, f in files.items()]
+    rp = Path(a.report)
+    if rp.exists() and rp.stat().st_mtime < max(f.stat().st_mtime for f in files.values()):
+        lines.append("- 注意：補資料報告比資料檔舊，異常清單可能不是這份資料的")
     lines.append("")
     for k, nm in (("tree", "凍結規則（入場樹＋出場樹）"), ("simple", "簡單規則對照")):
         s5, s10 = stats(res[k], 5), stats(res[k], 10)
