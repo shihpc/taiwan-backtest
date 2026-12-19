@@ -85,6 +85,8 @@
 - `paper/`（2026-12-17 新增，第 2 階段紙上自動化，**尚未排程**）：`paper_runner.py` 以即時快照模擬 v3-SL（plan／run／reconcile／probe／replay），規格 `paper-spec.md` 先於程式 commit、不回改；**沒有任何下單碼、不連券商**，與 `walkforward/ledger.csv` 逐日對帳，連續 20 個交易日一致才進模擬單階段。上機步驟見 `paper/RUN.md`；離線測試 `python3 paper/test_paper.py`。
 - `scripts/`：`analysis2.py`~`analysis19_bracket.py` 的研究腳本序列（全程留檔，刻意保留挖掘軌跡）
   ＋ `fetch_*.py`／`mtx_range_fade_backtest.py` 取數腳本（需 `FINMIND_TOKEN` Sponsor）。
+  `backfill_market_data.py`（2026-12-19 新增）：補小台日夜盤 1 分 K、美股日線、期貨與選擇權法人到 `data/backfill/`，
+  並校驗換月、夜盤歸屬日、缺漏與異常值，報告在 `output/backfill/`；只抓資料、無下單碼；日盤含 13:45:00 那根（walkforward 口徑是 13:44:59）、夜盤歸次一交易日；離線測試 `python3 scripts/test_backfill.py`。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
 - `audit/`：2026-09-05 獨立稽核——`AUDIT-REPORT.md`（報告）、`engine.py`（獨立重現引擎）、
   `run_*.py`、`research_spec.md`（事前判準）、`tests_audit.py`（離線回歸測試）、`out/`（稽核產出）。
