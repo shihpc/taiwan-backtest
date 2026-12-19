@@ -89,7 +89,8 @@ def load_days(bars: pd.DataFrame, tdays: list[str]) -> tuple[list[dict], dict]:
             bad.append(f"最後一根是 {g.hm.iloc[-1]}，不是 13:44")
         good[d] = dict(date=d, hm=g.hm.values, o=g.open.values.astype(float), h=g.high.values.astype(float),
                        l=g.low.values.astype(float), c=g.close.values.astype(float),
-                       contract=str(g["contract"].iloc[0]) if "contract" in g else "", own_issue="；".join(bad) or None)
+                       contract=str(g["contract"].iloc[0]) if "contract" in g else "", own_issue="；".join(bad) or None,
+                       short_end=g.hm.iloc[-1] < "13:30")
     if len(set(tdays)) != len(tdays):
         sys.exit("trading_days 有重複日期，停止")
     extra = sorted((set(good) | set(skipped)) - set(tdays))
@@ -106,9 +107,12 @@ def load_days(bars: pd.DataFrame, tdays: list[str]) -> tuple[list[dict], dict]:
         dd = good[d]
         dd["range_pct"] = (dd["h"].max() - dd["l"].min()) / dd["o"][0]
         prev = tdays[i - 1] if i > 0 else None
-        dd["prev_close"] = good[prev]["c"][-1] if prev in good else np.nan
+        ok = prev in good and not good[prev]["short_end"]
+        dd["prev_close"] = good[prev]["c"][-1] if ok else np.nan
         dd["prev_contract"] = good[prev]["contract"] if prev in good else ""
-        dd["prev_issue"] = None if prev in good else ("前一交易日沒有可用日盤" if prev else "沒有前一交易日")
+        dd["prev_issue"] = None if ok else (
+            f"前一交易日日盤只到 {good[prev]['hm'][-1]}，前收不可靠" if prev in good else
+            ("前一交易日沒有可用日盤" if prev else "沒有前一交易日"))
         win = [good[x]["range_pct"] for x in tdays[max(0, i - 20):i] if x in good]
         n_missing = min(i, 20) - len(win)
         dd["avg_range20"] = float(np.mean(win)) if i >= 20 and n_missing <= 2 else np.nan
@@ -122,7 +126,7 @@ def load_days(bars: pd.DataFrame, tdays: list[str]) -> tuple[list[dict], dict]:
 
 def us_sessions(before: str, n: int = 2) -> list[str]:
     """D 之前最後 n 個美股交易日（新到舊），依平日扣掉 NYSE 休市表。"""
-    if before > CAL_END:
+    if before < "2023-01-03" or before > CAL_END:
         sys.exit(f"{before} 超出寫死的 NYSE 休市表範圍（到 {CAL_END}），請先補休市表")
     out, x = [], pd.Timestamp(before)
     while len(out) < n:
@@ -160,7 +164,7 @@ def adr_for(t: pd.DataFrame, d: str) -> tuple[float, str | None, str | None]:
     if r.date != last2[0]:
         return np.nan, r.date, f"沒有 {last2[0]}（D 前最後美股交易日）的 TSM 收盤，最後一筆是 {r.date}"
     if r.prev_date != last2[1]:
-        return float(r.ret), r.date, f"TSM {r.date} 的前一筆是 {r.prev_date}，缺 {last2[1]}，報酬會跨兩天"
+        return np.nan, r.date, f"TSM {r.date} 的前一筆是 {r.prev_date}，缺 {last2[1]}，報酬會跨兩天"
     return float(r.ret), r.date, None
 
 

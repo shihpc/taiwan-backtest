@@ -220,7 +220,7 @@ def test_entry_and_exit_tree():
 
 
 def test_main_smoke(tmp=None):
-    """用暫存目錄跑 main：對照模式要標「不是最終測試」；正式結果已存在時不覆寫。"""
+    """用暫存目錄跑 main：對照模式要標「不是最終測試」，異常要標出是否有交易。"""
     import json, subprocess, tempfile
     import pandas as pd
     td = tdays(26)
@@ -241,6 +241,54 @@ def test_main_smoke(tmp=None):
         assert r.returncode == 0, r.stderr
         assert "不是最終測試" in r.stdout and f"{td[23]} day {td[23]} 09:00:00（有交易）" in r.stdout, r.stdout
         assert (tmpd / "o" / f"summary_{td[21]}_{td[25]}.md").exists()
+
+
+def test_holiday_table_matches_rules():
+    """休市表與規則算出的 NYSE 休市日一致（2025-01-09 國葬另列）。"""
+    import datetime as dtm
+    from dateutil.easter import easter
+
+    def nth(y, m, wd, n):
+        d = dtm.date(y, m, 1)
+        d += dtm.timedelta(days=(wd - d.weekday()) % 7)
+        return d + dtm.timedelta(weeks=n - 1)
+
+    def last(y, m, wd):
+        d = dtm.date(y, m + 1, 1) - dtm.timedelta(days=1)
+        return d - dtm.timedelta(days=(d.weekday() - wd) % 7)
+
+    def obs(d, newyear=False):
+        if d.weekday() == 5:
+            return None if newyear else d - dtm.timedelta(days=1)
+        return d + dtm.timedelta(days=1) if d.weekday() == 6 else d
+    want = {"2025-01-09"}
+    for y in range(2023, 2028):
+        ds = [obs(dtm.date(y, 1, 1), True), nth(y, 1, 0, 3), nth(y, 2, 0, 3), easter(y) - dtm.timedelta(days=2),
+              last(y, 5, 0), obs(dtm.date(y, 6, 19)), obs(dtm.date(y, 7, 4)), nth(y, 9, 0, 1), nth(y, 11, 3, 4),
+              obs(dtm.date(y, 12, 25))]
+        want |= {d.isoformat() for d in ds if d}
+    assert want == ft.NYSE_HOLIDAYS, (want ^ ft.NYSE_HOLIDAYS)
+
+
+def test_issue_days_not_traded():
+    td = tdays(24)
+    b, us = build_case(td, {21: 3.0, 22: 3.0, 23: 3.0}, {21: 10000, 22: 10000, 23: 10000})
+    b = b[~((b.trade_date == td[21]) & (b.ts.dt.strftime("%H:%M") == "08:45"))]   # 21 缺 08:45
+    b = b[~((b.trade_date == td[22]) & (b.ts.dt.strftime("%H:%M") >= "12:30"))]   # 22 只到 12:29（仍有 225 根）
+    days, _ = ft.load_days(b, td)
+    sk = {}
+    tr = ft.evaluate(days, ft.us_table(us), td[21], td[23], "tree", sk)
+    assert tr.empty, list(tr.date)            # 21、22 自身有問題；23 的前一天只到 12:29，前收不可靠
+    assert set(sk) == {td[21], td[22], td[23]} and "前收不可靠" in sk[td[23]]
+
+
+def test_calendar_bounds():
+    for d in ("2022-12-30", "2028-01-03"):
+        try:
+            ft.us_sessions(d)
+        except SystemExit:
+            continue
+        raise AssertionError(d)
 
 
 if __name__ == "__main__":
