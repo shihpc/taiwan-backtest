@@ -16,7 +16,7 @@ def sess_from(prices, sess="day", start="08:45", date="2026-09-01"):
     o = np.r_[p[0], p[:-1]]
     t0 = pd.Timestamp(f"{date} {start}")
     hm = np.array([(t0 + pd.Timedelta(minutes=i)).strftime("%H:%M") for i in range(len(p))])
-    return dict(date=date, sess=sess, seg="測試", half=1, hm=hm, off=np.array([ps.to_off(x, sess) for x in hm]),
+    return dict(date=date, sess=sess, seg="測試", half=1, k0="X", k1="X", hm=hm, off=np.array([ps.to_off(x, sess) for x in hm]),
                 o=o, h=np.maximum(o, p), l=np.minimum(o, p), c=p, atr20=400.0, dir_多數=1, dir_嚴格=1)
 
 
@@ -81,6 +81,20 @@ def test_signal_b_and_c_enter_after_qualification():
     assert rb is not None and rb["ep"] > 10140 and rb["ep"] < 10300, rb
     rc = ps.entry(s, 30, 0.5, True, "c")["ent"]
     assert rc is not None and not rc["stop_entry"] and s["off"][rc["i"]] % 5 == 0, rc
+
+
+def test_signal_b_pivot_above_frozen_E_is_invalid():
+    # ext=否：E 凍結在 10300；價格先衝到 10360（擺盪高點在 E 之上）再回到 10140，之後再上漲越過 E → 失效、不進場
+    p = (list(np.linspace(10000, 10300, 30)) + list(np.linspace(10300, 10360, 10))[1:] + list(np.linspace(10360, 10330, 6))[1:]
+         + list(np.linspace(10330, 10140, 25))[1:] + list(np.linspace(10140, 10290, 10))[1:] + [10400] + [10450] * 20)
+    s = sess_from(p)
+    assert ps.entry(s, 30, 0.5, False, "b")["ent"] is None
+    assert ps.entry(s, 30, 0.5, False, "a15")["ent"] is not None   # a 的進場價在 E 之下，照常進場
+
+
+def test_contract_mismatch_abstains():
+    a, b = dict(k0="202612", k1="202612"), dict(k0="202701", k1="202701")
+    assert not ps.same_k(a, b) and ps.same_k(a, dict(k0="202612", k1="202612"))
 
 
 def test_exit_structural_stop_and_tree_target():

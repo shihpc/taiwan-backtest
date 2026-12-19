@@ -20,7 +20,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "docs" / "PULLBACK_STUDY_SPEC.md"
-SPEC_SHA = "fb1d6475f0c3f36c9d01771e90b8bd11e58c42adac6618973be4bc31bc5b4288"
+SPEC_SHA = "3a1d39e10a1e649ec10079394680f5d8548764253bbb528e72acd5de422e3ebb"
 BF = ROOT / "data" / "backfill"
 OUT = ROOT / "output" / "pullback_study"
 
@@ -60,7 +60,7 @@ def load_sessions(bars: pd.DataFrame, tdays: list[str]) -> list[dict]:
     b["trade_date"] = pd.to_datetime(b["trade_date"]).dt.strftime("%Y-%m-%d")
     b["hm"] = b["ts"].dt.strftime("%H:%M")
     day = b[(b.session == "day") & (b.hm >= "08:45") & (b.hm <= "13:44")]
-    night = b[(b.session == "night") & ((b.hm >= "15:00") | (b.hm <= "05:00"))]
+    night = b[(b.session == "night") & ((b.hm >= "15:00") | (b.hm <= "04:59"))]   # 不含 05:00 收盤那根
     tset = set(tdays)
     out = []
     for name, df in (("day", day), ("night", night)):
@@ -70,6 +70,7 @@ def load_sessions(bars: pd.DataFrame, tdays: list[str]) -> list[dict]:
             g = g.sort_values("ts")
             hm = g.hm.values
             out.append(dict(date=d, sess=name, hm=hm, off=np.array([to_off(x, name) for x in hm]),
+                            k0=str(g.contract.iloc[0]) if "contract" in g else "", k1=str(g.contract.iloc[-1]) if "contract" in g else "",
                             o=g.open.values.astype(float), h=g.high.values.astype(float),
                             l=g.low.values.astype(float), c=g.close.values.astype(float)))
     return out
@@ -94,6 +95,11 @@ def last_ret(US: dict, sym: str, before: str):
     dates, r = US[sym]
     k = np.searchsorted(dates, before) - 1   # 嚴格早於 before 的最後一個美股交易日
     return float(r[k]) if k >= 0 else np.nan
+
+
+def same_k(a: dict, b: dict) -> bool:
+    """兩盤用的是同一個合約月份才比較收盤（換月、結算日跨合約時棄權）。"""
+    return a["k1"] == b["k1"]
 
 
 def vote(x: float, th: float) -> int:
@@ -130,11 +136,11 @@ def add_context(sess: list[dict], tdays: list[str], US: dict):
                 for sym, th in DAY_THETA.items():
                     votes.append(vote(last_ret(US, sym, d), th))
                 p, nt = dmap.get(prev(d)), nmap.get(d)
-                votes.append(vote((nt["c"][-1] / p["c"][-1] - 1) * 100, TW_THETA) if (p and nt) else 0)
+                votes.append(vote((nt["c"][-1] / p["c"][-1] - 1) * 100, TW_THETA) if (p and nt and same_k(p, nt)) else 0)
             else:
                 c_day = dmap.get(prev(d))
                 cc = dmap.get(prev(d, 2))
-                votes.append(vote((c_day["c"][-1] / cc["c"][-1] - 1) * 100, TW_THETA) if (c_day and cc) else 0)
+                votes.append(vote((c_day["c"][-1] / cc["c"][-1] - 1) * 100, TW_THETA) if (c_day and cc and same_k(cc, c_day)) else 0)
                 votes.append(vote((c_day["c"][-1] / c_day["o"][0] - 1) * 100, TW_THETA) if c_day else 0)
                 votes.append(vote(last_ret(US, "^SOX", prev(d)), DAY_THETA["^SOX"]) if prev(d) else 0)
             up, dn = votes.count(1), votes.count(-1)
@@ -210,6 +216,8 @@ def entry(s: dict, W: int, f: float, ext: bool, sig: str):
                     trig = Q + g * R
                 elif sig == "b" and piv is not None:
                     trig = piv + 1
+                if trig is not None and trig > E:
+                    trig = None                 # 進場價高於 E：碰到時已越過 E，依規格失效（下面會判）
                 if trig is not None and H[i] >= trig:
                     res["ent"] = dict(i=i, ep=float(max(trig, O[i])), E=E, P=P, R=R, Q=Q, stop_entry=True)
                     return res
@@ -463,6 +471,10 @@ def main():
         print("沒有任何進場")
         return
     G = grid_train(T)
+    if G.empty:
+        (out / "summary.md").write_text("\n".join(lines + ["訓練段沒有任何進場。"]), encoding="utf-8")
+        print("訓練段沒有任何進場")
+        return
     G.drop(columns=[c for c in G.columns if c.startswith("_")]).to_csv(out / "train_grid.csv", index=False)
     # 2. 訓練段：各維度平均（只作描述）
     Gm = G[G.filt == "多數"]
