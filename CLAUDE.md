@@ -91,6 +91,8 @@
   凍結規則不得為了改善結果而修改；美股交易日用程式內寫死的 NYSE 休市表（到 2027 年底，之後要補）；離線測試 `python3 scripts/test_final_test.py`。
   `swing_study.py`（2026-12-19 新增）：盤中波段（zigzag）日夜盤描述統計與順勢策略，照 `docs/SWING_STUDY_SPEC.md`（核對 sha256）讀 `data/backfill/`，
   只輸出統計到 `output/swing_study/`；判定規則寫死在程式裡；離線測試 `python3 scripts/test_swing_study.py`。
+  `pullback_study.py`（2026-12-19 新增）：早盤間距＋回撤再進場（使用者原文策略）日夜盤研究，照 `docs/PULLBACK_STUDY_SPEC.md`（核對 sha256）讀 `data/backfill/`，
+  只輸出統計到 `output/pullback_study/`；選參數只用訓練段、判定規則寫死；離線測試 `python3 scripts/test_pullback_study.py`。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
 - `audit/`：2026-09-05 獨立稽核——`AUDIT-REPORT.md`（報告）、`engine.py`（獨立重現引擎）、
   `run_*.py`、`research_spec.md`（事前判準）、`tests_audit.py`（離線回歸測試）、`out/`（稽核產出）。
