@@ -1,9 +1,11 @@
 """早盤間距＋回撤再進場研究（日盤＋夜盤；只輸出統計，不連網、不下單）。
 
-規格：docs/PULLBACK_STUDY_SPEC.md（跑前核對 sha256）。主機上跑：
-    python3 scripts/pullback_study.py
+規格：docs/PULLBACK_STUDY_SPEC.md（v1，點數口徑）與 docs/PULLBACK_STUDY_V2_SPEC.md（v2，價位比例口徑），跑前核對 sha256。主機上跑：
+    python3 scripts/pullback_study.py                 # v1
+    python3 scripts/pullback_study.py --version v2    # v2，寫到 output/pullback_study_v2/
 讀：data/backfill/mtx_bars.parquet、trading_days.parquet、us_daily.parquet
-寫：output/pullback_study/summary.md、train_grid.csv（只有訓練段）、selected.csv（只有統計，沒有原始行情）
+寫：output/pullback_study/（v1）或 output/pullback_study_v2/（v2）的 summary.md、funnel.csv、train_grid.csv（只有訓練段）、selected.csv
+    （只有統計，沒有原始行情）
 
 程式一律把空方向的價格取負號，當成多方向處理（H=-low、L=-high），所以判斷都寫成做多。
 """
@@ -19,19 +21,24 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
-SPEC = ROOT / "docs" / "PULLBACK_STUDY_SPEC.md"
-SPEC_SHA = "3a1d39e10a1e649ec10079394680f5d8548764253bbb528e72acd5de422e3ebb"
 BF = ROOT / "data" / "backfill"
-OUT = ROOT / "output" / "pullback_study"
+# 兩版只差三個點數參數的單位：v1 用小台點；v2 用該盤開盤價的百分比（200／120／10 點以約 44,000 換算）
+VERSIONS = {
+    "v1": dict(spec="PULLBACK_STUDY_SPEC.md", sha="3a1d39e10a1e649ec10079394680f5d8548764253bbb528e72acd5de422e3ebb",
+               out="pullback_study", unit="pts", floor=200.0, fix=120.0, buf=10.0, fix_label="固定120"),
+    "v2": dict(spec="PULLBACK_STUDY_V2_SPEC.md", sha="baf06501052723a2fef651e9dc3c52c3f368826d8af0f4df8f2d31d32f5c736f",
+               out="pullback_study_v2", unit="pct", floor=0.45, fix=0.27, buf=0.02, fix_label="固定0.27%"),
+}
+CFG = VERSIONS["v1"]
 
 COST, COST2 = 5, 10
-MIN_PTS = 200
+MIN_PTS = 200          # v1 的間距下限；實際用的是每盤的 s["floor"]
 W_GRID = (30, 60)
 F_GRID = (0.382, 0.5, 0.618)
 EXT_GRID = (True, False)
 SIG_GRID = ("a15", "a25", "b", "c")
 K_GRID = (0.0, 0.35, 0.5)
-STOPS = ("結構", "固定120", "比例0.4R")
+STOPS = ("結構", CFG["fix_label"], "比例0.4R")
 EXITS = ("回原極點", "收盤", "決策樹")
 FILTERS = ("多數", "嚴格", "不過濾")
 LAST_ENTRY = {"day": "12:00", "night": "03:00"}
@@ -41,9 +48,23 @@ DAY_THETA = {"^SOX": 0.5, "^IXIC": 0.3, "TSM": 0.5}
 TW_THETA = 0.2
 
 
+def set_version(v: str):
+    global CFG, STOPS
+    CFG = VERSIONS[v]
+    STOPS = ("結構", CFG["fix_label"], "比例0.4R")
+
+
 def check_spec():
-    if hashlib.sha256(SPEC.read_bytes()).hexdigest() != SPEC_SHA:
-        sys.exit("PULLBACK_STUDY_SPEC.md 的 sha256 和寫定值不同，停止")
+    spec = ROOT / "docs" / CFG["spec"]
+    if hashlib.sha256(spec.read_bytes()).hexdigest() != CFG["sha"]:
+        sys.exit(f"{CFG['spec']} 的 sha256 和寫定值不同，停止")
+
+
+def units(p0: float) -> tuple[float, float, float]:
+    """回傳這一盤的 (間距下限, 固定停損, 結構停損緩衝)，單位都是小台點；p0＝該盤第一根開盤價（盤前就知道）。"""
+    if CFG["unit"] == "pts":
+        return CFG["floor"], CFG["fix"], CFG["buf"]
+    return tuple(p0 * CFG[k] / 100 for k in ("floor", "fix", "buf"))
 
 
 def to_off(hm: str, sess: str) -> int:
@@ -126,6 +147,7 @@ def add_context(sess: list[dict], tdays: list[str], US: dict):
         ss = [s for s in sess if s["sess"] == name]
         rng = []
         for s in ss:
+            s["floor"], s["fix"], s["buf"] = units(float(s["o"][0]))
             s["atr20"] = float(np.mean(rng[-20:])) if len(rng) >= 20 else np.nan
             rng.append(s["h"].max() - s["l"].min())
             s["seg"] = "訓練" if s["date"] <= tr_end else ("驗證" if s["date"] <= va_end else "測試")
@@ -183,7 +205,7 @@ def entry(s: dict, W: int, f: float, ext: bool, sig: str):
         return None
     d, R0, j, Et = w
     res = dict(d=d, R0=R0, ent=None)
-    if R0 < MIN_PTS:
+    if R0 < s.get("floor", MIN_PTS):
         return res
     O, H, L, C = norm(s, d)
     n = len(O)
@@ -261,9 +283,10 @@ def exit_sim(s: dict, d: int, ent: dict, stop_kind: str, exit_kind: str) -> dict
     O, H, L, C = norm(s, d)
     n = len(O)
     i0, ep, E, R, Q = ent["i"], ent["ep"], ent["E"], ent["R"], ent["Q"]
-    stop = {"結構": Q - BUF, "固定120": ep - 120, "比例0.4R": ep - 0.4 * R}[stop_kind]
+    buf, fix = s.get("buf", BUF), s.get("fix", 120.0)
+    stop = {STOPS[0]: Q - buf, STOPS[1]: ep - fix, STOPS[2]: ep - 0.4 * R}[stop_kind]
     if stop >= ep:
-        stop = ep - BUF
+        stop = ep - buf
     risk = ep - stop
     tgt = {"回原極點": max(E, ep + 0.25 * R), "收盤": np.inf, "決策樹": max(E + 0.618 * R, ep + 0.25 * R)}[exit_kind]
     mfe, mae = ep, ep
@@ -356,7 +379,7 @@ def build_trades(sess: list[dict]) -> pd.DataFrame:
             ent = r["ent"]
             ps = path_stats(s, r["d"], ent)
             base = dict(date=s["date"], sess=s["sess"], seg=s["seg"], half=s["half"], W=W, f=f, ext=ext, sig=sig,
-                        d=r["d"], R0=r["R0"], R=ent["R"], atr20=s["atr20"], dir_多數=s["dir_多數"], dir_嚴格=s["dir_嚴格"],
+                        d=r["d"], R0=r["R0"], R=ent["R"], atr20=s["atr20"], floor=s["floor"], dir_多數=s["dir_多數"], dir_嚴格=s["dir_嚴格"],
                         hm=s["hm"][ent["i"]], **ps)
             for sk, xk in itertools.product(STOPS, EXITS):
                 rows.append(dict(base, stop=sk, exit=xk, **exit_sim(s, r["d"], ent, sk, xk)))
@@ -364,7 +387,7 @@ def build_trades(sess: list[dict]) -> pd.DataFrame:
 
 
 def apply_filter(T: pd.DataFrame, filt: str, k: float) -> pd.DataFrame:
-    m = T.R0 >= np.maximum(MIN_PTS, k * T.atr20)
+    m = T.R0 >= np.maximum(T.floor, k * T.atr20)
     if filt != "不過濾":
         m &= T[f"dir_{filt}"] == T.d
     return T[m]
@@ -383,7 +406,7 @@ def funnel(sess: list[dict]) -> pd.DataFrame:
                     if w is None:
                         continue
                     d, R, j, Et = w
-                    if R < max(MIN_PTS, k * s["atr20"]):
+                    if R < max(s["floor"], k * s["atr20"]):
                         continue
                     gap += 1
                     if s["dir_多數"] != d:
@@ -439,10 +462,13 @@ def subset(T, row, **over):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=str(BF))
-    ap.add_argument("--out", default=str(OUT))
+    ap.add_argument("--version", choices=sorted(VERSIONS), default="v1")
+    ap.add_argument("--out", default=None)
     a = ap.parse_args()
+    set_version(a.version)
     check_spec()
-    bf, out = Path(a.data), Path(a.out)
+    bf = Path(a.data)
+    out = Path(a.out) if a.out else ROOT / "output" / CFG["out"]
     bars = pd.read_parquet(bf / "mtx_bars.parquet")
     tdays = sorted(pd.to_datetime(pd.read_parquet(bf / "trading_days.parquet")["date"]).dt.strftime("%Y-%m-%d"))
     us = pd.read_parquet(bf / "us_daily.parquet") if (bf / "us_daily.parquet").exists() else None
@@ -451,7 +477,9 @@ def main():
         sys.exit("沒有可用的盤")
     cut = add_context(sess, tdays, us_returns(us))
     out.mkdir(parents=True, exist_ok=True)
-    lines = ["# 早盤間距＋回撤再進場研究", "",
+    unit_txt = ("間距下限 200 點、固定停損 120 點、結構停損緩衝 10 點" if CFG["unit"] == "pts" else
+                f"間距下限＝該盤開盤價 × {CFG['floor']}%、固定停損 × {CFG['fix']}%、結構停損緩衝 × {CFG['buf']}%")
+    lines = [f"# 早盤間距＋回撤再進場研究（{a.version}）", "", f"規格：docs/{CFG['spec']}；{unit_txt}。",
              f"資料：{min(s['date'] for s in sess)} ～ {max(s['date'] for s in sess)}；"
              f"日盤 {sum(s['sess'] == 'day' for s in sess)} 盤、夜盤 {sum(s['sess'] == 'night' for s in sess)} 盤。",
              f"切段：訓練 ≤ {cut['train_end']}（前半 ≤ {cut['half']}）；驗證 ≤ {cut['val_end']}；之後為保留段。",
@@ -487,6 +515,7 @@ def main():
               md(G[G.n >= 10].groupby(["sess", "filt"]).agg(平均筆數=("n", "mean"), 平均每筆=("ev", "mean")).reset_index(), 2), ""]
     # 3. 停損分析（訓練段；固定照原文的 W=30、f=0.5，ext=是、k=0、方向多數，每個訊號分開，一天最多一次進場）
     Tt = apply_filter(T[(T.seg == "訓練") & (T.W == 30) & (T.f == 0.5) & T.ext], "多數", 0.0)
+    buf_txt = "10 點" if CFG["unit"] == "pts" else f"開盤價 × {CFG['buf']}%"
     if not Tt.empty:
         sa = Tt[Tt.exit.isin(["收盤", "決策樹"])].groupby(["sess", "sig", "exit", "stop"]).agg(
             筆數=("pts", "size"), 平均停損距離點=("risk", "mean"), 停損出場比例=("how", lambda x: (x == "停損").mean() * 100),
@@ -502,7 +531,7 @@ def main():
         lines += ["## 3. 停損分析（訓練段；W=30、f=0.5、ext=是、k=0、方向多數；只作描述）", "",
                   "停損方式比較（出場＝收盤或決策樹）：", "", md(sa, 2), "",
                   "停損該放多遠：進場後的不利幅度（點；不管停損，看到收盤）。「回到E前跌破Q」是最後有回到原極點 E 的進場，"
-                  "途中跌破回撤極值 Q 幾點；數字大代表結構停損（Q 外 10 點）會常被洗掉。", "", md(mae, 1), ""]
+                  f"途中跌破回撤極值 Q 幾點；數字大代表結構停損（Q 外 {buf_txt}）會常被洗掉。", "", md(mae, 1), ""]
     # 4. 選參數與判定
     lines += ["## 4. 選參數與判定（規格第 7 節）", ""]
     sel_rows = []
