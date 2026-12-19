@@ -89,6 +89,8 @@
   並校驗換月、夜盤歸屬日、缺漏與異常值，報告在 `output/backfill/`；只抓資料、無下單碼；日盤含 13:45:00 那根（walkforward 口徑是 13:44:59）、夜盤歸次一交易日；離線測試 `python3 scripts/test_backfill.py`。
   `final_test.py`（2026-12-19 新增）：回吐策略最終樣本外測試，照 `docs/FINAL_TEST_SPEC.md`（跑前核對 sha256）讀 `data/backfill/`，只輸出結果到 `output/final_test/`；
   凍結規則不得為了改善結果而修改；美股交易日用程式內寫死的 NYSE 休市表（到 2027 年底，之後要補）；離線測試 `python3 scripts/test_final_test.py`。
+  `swing_study.py`（2026-12-19 新增）：盤中波段（zigzag）日夜盤描述統計與順勢策略，照 `docs/SWING_STUDY_SPEC.md`（核對 sha256）讀 `data/backfill/`，
+  只輸出統計到 `output/swing_study/`；判定規則寫死在程式裡；離線測試 `python3 scripts/test_swing_study.py`。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
 - `audit/`：2026-09-05 獨立稽核——`AUDIT-REPORT.md`（報告）、`engine.py`（獨立重現引擎）、
   `run_*.py`、`research_spec.md`（事前判準）、`tests_audit.py`（離線回歸測試）、`out/`（稽核產出）。
