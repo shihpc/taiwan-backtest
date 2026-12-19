@@ -46,7 +46,7 @@ def test_sim_entry_and_trailing_exit():
     path = list(np.linspace(10000, 10120, 61)) + list(np.linspace(10120, 10060, 31)) + [10060] * 10
     T = ss.sim(sess_from(path), 0.5, 0.5)
     t = T[0]
-    assert t["side"] == 1 and t["ep"] >= 10050 and t["how"] == "移動停利"
+    assert t["side"] == 1 and t["ep"] == 10050 and t["how"] == "移動停利"
     assert abs(t["xp"] - (10120 - 50)) < 3, t["xp"]  # 從進場後高點反向 0.5% 出場
     assert t["pts"] == t["side"] * (t["xp"] - t["ep"]) - ss.COST
 
@@ -60,6 +60,61 @@ def test_night_entry_window():
     assert ss.sim(s, 0.5, 0.5) == []
 
 
+def test_short_gap_fill_and_reverse():
+    # 空單：從 10000 跌到 9880；第 30 根開盤直接跳到 9900（停止單 9950 用開盤價 9900 成交）
+    path = [10000.0] * 29 + list(np.linspace(9900, 9880, 20)) + list(np.linspace(9880, 9960, 40)) + [9960] * 5
+    s = sess_from(path)
+    s["o"][29] = 9900.0
+    s["h"][29] = 9900.0
+    T = ss.sim(s, 0.5, 0.5)
+    t = T[0]
+    assert t["side"] == -1 and t["ep"] == 9900.0, t
+    # 從最低 9880 反彈 0.5%（50 點）出場；同一根確認向上一段並反手做多
+    assert t["how"] == "移動停利" and abs(t["xp"] - 9930) < 3
+    assert len(T) >= 2 and T[1]["side"] == 1 and T[1]["i"] == t["xi"]
+
+
+def test_x_greater_than_r_and_day_window():
+    # X=1.0%、r=0.5%：要走滿 100 點才進場
+    path = list(np.linspace(10000, 10150, 151)) + [10150] * 10
+    t = ss.sim(sess_from(path), 1.0, 0.5)[0]
+    assert t["ep"] == 10100 and t["how"] == "收盤"
+    # 日盤 13:01 之後才走出來，不能進場
+    late = [10000.0] * 256 + list(np.linspace(10000, 10100, 30))
+    s = sess_from(late)
+    assert s["hm"][256] == "13:01"
+    assert ss.sim(s, 0.5, 0.5) == []
+
+
+def test_night_after_midnight_ok():
+    n = 10 * 60  # 01:00
+    path = [10000.0] * n + list(np.linspace(10000, 10100, 25)) + [10100] * 10
+    s = sess_from(path, sess="night", start="15:00")
+    T = ss.sim(s, 0.5, 0.5)
+    assert len(T) == 1 and T[0]["hm"].startswith("01:"), T
+
+
+def test_select_night():
+    base = dict(盤="night", 量比門檻=np.nan, win=50.0, tot=1.0, mdd=2.0)
+    rows = []
+    def add(X, r, vf, tr_ev, h1, h2, n, val_ok=True, test_ok=True):
+        rows.append(dict(base, X=X, r=r, 量能濾網=vf, 期間="訓練", n=n, ev=tr_ev, tot10=1.0, 前半ev=h1, 後半ev=h2))
+        for seg, ok in (("驗證", val_ok), ("測試", test_ok)):
+            rows.append(dict(base, X=X, r=r, 量能濾網=vf, 期間=seg, n=50, ev=0.02 if ok else -0.01, tot10=1.0 if ok else -1.0,
+                             前半ev=np.nan, 後半ev=np.nan))
+    add(0.5, 0.3, "關", 0.05, 0.01, 0.02, 150, val_ok=False)
+    add(0.5, 0.5, "含當分鐘", 0.08, 0.02, -0.01, 150)            # 後半為負，不能選
+    add(0.75, 0.5, "含當分鐘", 0.04, 0.01, 0.03, 120)
+    add(1.0, 0.5, "關", 0.20, 0.10, 0.10, 80)                    # 筆數不夠
+    add(0.3, 0.3, "不含當分鐘", 0.30, 0.1, 0.1, 500)             # 照規格不在選項裡
+    G = pd.DataFrame(rows)
+    best, sel, ok = ss.select_night(G)
+    assert (best.X, best.r, best.量能濾網) == (0.5, 0.3, "關") and ok == {"驗證": False, "測試": True}
+    best2, _, _ = ss.select_night(G, ("關", "不含當分鐘"))
+    assert (best2.X, best2.r) == (0.3, 0.3)
+    assert ss.select_night(G[G.X == 1.0]) is None
+
+
 def test_settle_week():
     assert ss.settle_week("2026-12-14") and ss.settle_week("2026-12-18") and ss.settle_week("2026-12-16")
     assert not ss.settle_week("2026-12-21") and not ss.settle_week("2026-12-11")
@@ -70,7 +125,7 @@ def test_variants():
                           side=[1, -1, 1, 1, -1], pct=[-0.1, -0.1, 0.2, 0.1, 0.3], pts=[-1, -1, 2, 1, 3], ep=1.0))
     v = ss.variants(T)
     assert len(v["每盤最多 1 筆"]) == 2 and len(v["每盤最多 2 筆"]) == 3
-    assert len(v["不反手"]) == 3          # 第 2、3 筆都是上一筆出場那分鐘反向進場
+    assert len(v["不反手"]) == 4          # 第 2 筆是第 1 筆出場那分鐘反向進場；第 2 筆沒做，第 3 筆就不算反手
     assert len(v["連 1 筆虧損就停該盤"]) == 2 and len(v["連 2 筆虧損就停該盤"]) == 3
     assert len(v["只做多"]) == 3 and len(v["只做空"]) == 2
 

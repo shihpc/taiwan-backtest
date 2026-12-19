@@ -215,8 +215,10 @@ def sim(s: dict, X_pct: float, r_pct: float) -> list[dict]:
                 ep = max(trig, o[i]) if dirn == 1 else min(trig, o[i])
                 v5 = v[max(0, i - 4):i + 1].mean()
                 vd = cumv[i] / (i + 1)
+                # 規格 H 的量比含進場當分鐘（停止單成交時整分鐘的量其實還不知道）；v5p 是不含當分鐘的版本，只作描述
+                v5p = v[max(0, i - 5):i].mean() / (cumv[i - 1] / i) if i > 0 and cumv[i - 1] > 0 else np.nan
                 pos = dict(date=s["date"], sess=s["sess"], seg=s["seg"], side=dirn, ep=ep, ext=E, i=i, hm=hm[i],
-                           v5r=v5 / vd if vd > 0 else np.nan)
+                           v5r=v5 / vd if vd > 0 else np.nan, v5p=v5p)
                 entered = True
     if pos:
         pos.update(xp=c[-1], xi=len(hm) - 1, how="收盤")
@@ -256,7 +258,7 @@ def variants(T: pd.DataFrame) -> dict:
         rev = prev is not None and (prev.date, prev.sess) == (r.date, r.sess) and prev.xi == r.i and prev.side != r.side
         if not rev:
             keep.append(idx)
-        prev = r
+            prev = r          # 只拿真的有做的那筆比對；前一筆沒做，下一筆就不算反手
     out["不反手"] = T.loc[keep]
     for n in (1, 2):
         keep = []
@@ -312,6 +314,19 @@ def cont_table(L: pd.DataFrame, by: list[str], Xs=(0.3, 0.5, 0.75, 1.0)) -> pd.D
             rows.append({**dict(zip(by, key)), "已走X%": X, "段數": len(a), "再走0.25%機率": (ex >= 0.25).mean() * 100,
                          "再走0.5%機率": (ex >= 0.5).mean() * 100, "平均再走%": ex.mean(), "中位再走%": ex.median()})
     return pd.DataFrame(rows)
+
+
+def select_night(G: pd.DataFrame, opts=("關", "含當分鐘")):
+    """附錄 I：夜盤訓練段筆數 ≥100、前後兩半每筆期望值都 > 0 的組合中，取訓練段期望值最高的一組；
+    回傳 (選到的列, 該組各段結果, {段: 是否過門檻})，沒有候選回傳 None。"""
+    Gn = G[(G.盤 == "night") & (G.期間 == "訓練") & G.量能濾網.isin(opts)]
+    cand = Gn[(Gn.n >= 100) & (Gn.前半ev > 0) & (Gn.後半ev > 0)]
+    if cand.empty:
+        return None
+    best = cand.sort_values(["ev", "X", "r"], ascending=[False, True, True], kind="stable").iloc[0]
+    sel = G[(G.盤 == "night") & (G.X == best.X) & (G.r == best.r) & (G.量能濾網 == best.量能濾網)]
+    ok = {seg: passes(sel[sel.期間 == seg].iloc[0].to_dict()) for seg in ("驗證", "測試") if (sel.期間 == seg).any()}
+    return best, sel, ok
 
 
 def main():
@@ -395,20 +410,26 @@ def main():
                 if T.empty:
                     continue
                 cache[(sess_name, X, r)] = T
-                q = T[T.seg == "訓練"].v5r.quantile(0.75) if (T.seg == "訓練").any() else np.nan
-                for vf in (False, True):
-                    TT = T[T.v5r >= q] if vf else T
+                tr = T[T.seg == "訓練"]
+                qs = {"含當分鐘": tr.v5r.quantile(0.75), "不含當分鐘": tr.v5p.quantile(0.75)} if len(tr) else {}
+                for vf in ("關", "含當分鐘", "不含當分鐘"):
+                    if vf != "關" and vf not in qs:
+                        continue
+                    q = qs.get(vf, np.nan)
+                    TT = T if vf == "關" else T[T[{"含當分鐘": "v5r", "不含當分鐘": "v5p"}[vf]] >= q]
                     for seg in ("訓練", "驗證", "測試"):
                         Ts = TT[TT.seg == seg]
                         s5 = st(Ts)
                         h1 = st(Ts[Ts.date <= HALF]) if seg == "訓練" else {}
                         h2 = st(Ts[Ts.date > HALF]) if seg == "訓練" else {}
-                        grid_rows.append(dict(盤=sess_name, X=X, r=r, 量能濾網=vf, 量比門檻=q if vf else np.nan, 期間=seg, **s5,
+                        grid_rows.append(dict(盤=sess_name, X=X, r=r, 量能濾網=vf, 量比門檻=q, 期間=seg, **s5,
                                               前半ev=h1.get("ev"), 後半ev=h2.get("ev")))
     G = pd.DataFrame(grid_rows)
     G.to_csv(out / "grid.csv", index=False)
     lines += ["## 4. 策略網格（各段都列出；只作描述）", "",
-              "ev＝扣 5 點後每筆 %、tot＝累計 %、tot10＝扣 10 點累計 %、mdd＝最大回撤 %。", "",
+              "ev＝扣 5 點後每筆 %、tot＝累計 %、tot10＝扣 10 點累計 %、mdd＝最大回撤 %。",
+              "注意：量能濾網「含當分鐘」是規格 H 的寫法，會用到進場那一整分鐘的量（成交當下還不知道），結果偏樂觀；「不含當分鐘」才是實際做得到的版本。",
+              "停止單實際會有滑價，5 點成本可能偏少，請以 tot10 為參考。同一分鐘內高低點先後不明，程式一律先判出場、轉折。", "",
               md(G[G.期間 != "訓練"].drop(columns=["前半ev", "後半ev"]), 3), "",
               "訓練段（含前後半）：", "", md(G[G.期間 == "訓練"], 3), ""]
     # 5. 判定一：日盤 S1
@@ -416,11 +437,15 @@ def main():
     Td = cache.get(("day", S1["X"], S1["r"]))
     if Td is not None:
         T1 = Td[Td.v5r >= S1["vq"]]
+        qp = Td[Td.seg == "訓練"].v5p.quantile(0.75)
+        T1p = Td[Td.v5p >= qp]
         rows = []
         for seg in ("訓練", "驗證", "測試"):
             Ts = T1[T1.seg == seg]
             for nm, TT in variants(Ts).items():
                 rows.append(dict(期間=seg, 變體=nm, **st(TT)))
+            rows.append(dict(期間=seg, 變體=f"量比改為不含當分鐘（≥{qp:.3f}，只作描述）", **st(T1p[T1p.seg == seg])))
+            rows.append(dict(期間=seg, 變體="不加量能濾網（只作描述）", **st(Td[Td.seg == seg])))
         V = pd.DataFrame(rows)
         V.to_csv(out / "s1_variants.csv", index=False)
         T1.drop(columns=["ext"]).to_csv(out / "s1_trades.csv", index=False)
@@ -430,25 +455,27 @@ def main():
         lines.append("")
     # 6. 判定二：夜盤自動選組合
     lines += ["## 6. 判定二：夜盤（附錄 I 的選法）", ""]
-    Gn = G[(G.盤 == "night") & (G.期間 == "訓練")]
-    cand = Gn[(Gn.n >= 100) & (Gn.前半ev > 0) & (Gn.後半ev > 0)]
-    if Gn.empty:
+    if not (G.盤 == "night").any():
         lines.append("- 沒有夜盤資料")
-    elif cand.empty:
-        lines.append("- 夜盤無候選：訓練段沒有任何組合筆數 ≥100 且前後兩半都為正。判定：夜盤未通過。")
     else:
-        best = cand.sort_values("ev", ascending=False).iloc[0]
-        pick = dict(X=best.X, r=best.r, 量能濾網=bool(best.量能濾網))
-        sel = G[(G.盤 == "night") & (G.X == best.X) & (G.r == best.r) & (G.量能濾網 == best.量能濾網)]
-        lines += [f"- 選到：X={best.X}%、r={best.r}%、量能濾網={'開' if best.量能濾網 else '關'}", "", md(sel, 3), ""]
-        ok = {seg: passes(sel[sel.期間 == seg].iloc[0].to_dict()) for seg in ("驗證", "測試") if (sel.期間 == seg).any()}
-        verdict = "通過" if ok.get("驗證") and ok.get("測試") else "未通過"
-        lines.append(f"- 驗證段：{'過' if ok.get('驗證') else '未過'}；測試段：{'過' if ok.get('測試') else '未過'}。判定：夜盤{verdict}。")
-        T = cache[("night", pick["X"], pick["r"])]
-        if pick["量能濾網"]:
-            T = T[T.v5r >= float(best.量比門檻)]
-        rows = [dict(期間=seg, 變體=nm, **st(TT)) for seg in ("訓練", "驗證", "測試") for nm, TT in variants(T[T.seg == seg]).items()]
-        lines += ["", md(pd.DataFrame(rows), 3)]
+        for opts, label in ((("關", "含當分鐘"), "判定（照規格）"), (("關", "不含當分鐘"), "描述（量比改為不含當分鐘）")):
+            res = select_night(G, opts)
+            lines.append(f"### {label}")
+            if res is None:
+                lines.append("- 夜盤無候選：訓練段沒有任何組合筆數 ≥100 且前後兩半都為正。" + ("判定：夜盤未通過。" if opts[1] == "含當分鐘" else ""))
+                continue
+            best, sel, ok = res
+            lines += [f"- 選到：X={best.X}%、r={best.r}%、量能濾網={best.量能濾網}", "", md(sel, 3), ""]
+            verdict = "通過" if ok.get("驗證") and ok.get("測試") else "未通過"
+            lines.append(f"- 驗證段：{'過' if ok.get('驗證') else '未過'}；測試段：{'過' if ok.get('測試') else '未過'}。"
+                         + (f"判定：夜盤{verdict}" + ("（但量比含當分鐘，結果偏樂觀）" if best.量能濾網 == "含當分鐘" else "") + "。"
+                            if opts[1] == "含當分鐘" else f"若照這個版本：{verdict}（只作描述）。"))
+            T = cache[("night", best.X, best.r)]
+            if best.量能濾網 != "關":
+                T = T[T[{"含當分鐘": "v5r", "不含當分鐘": "v5p"}[best.量能濾網]] >= float(best.量比門檻)]
+            rows = [dict(期間=seg, 變體=nm, **st(TT)) for seg in ("訓練", "驗證", "測試")
+                    for nm, TT in variants(T[T.seg == seg]).items()]
+            lines += ["", md(pd.DataFrame(rows), 3), ""]
     lines.append("")
     txt = "\n".join(lines) + "\n"
     (out / "summary.md").write_text(txt)
