@@ -10,6 +10,9 @@
 3. `python3 paper_runner.py probe` 印出期貨快照原始資料，找出小台近月與次月的 `futures_id`，
    填進 `MTX_SNAPSHOT_ID`、`MTX_SNAPSHOT_ID_NEXT`（每月換月後更新）。
 
+## 報價來源：暫用大台（2026-12-21 pc 裁定，偏離規格）
+`paper-spec.md` 寫小台，但 FinMind `taiwan_futures_snapshot` 官方文件的 data_id 只列 TXF／TMF／CDF，2026-12-18 主機 probe 也只看到 TXF、TMF（當時 probe 只看前 400 筆，小台是否真的沒有尚未定案）。pc 裁定紙上執行器先用**大台近月／次月**（`MTX_SNAPSHOT_ID=TXFA7`、`MTX_SNAPSHOT_ID_NEXT=TXFB7`，變數名沿用）當報價來源，損益仍以點數計。規格凍結不改，以本節為記錄。影響：前推帳是小台 tick，對帳的 08:45 進場價容差只有 2 點，大小台開盤價差可能造成「不一致（進場價）」。確認快照有小台後應改回小台。
+
 ## 排程（台北時間）
 ```
 CRON_TZ=Asia/Taipei
