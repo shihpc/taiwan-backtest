@@ -76,11 +76,14 @@ def first_cls(r1g: float) -> str:
 
 def describe(dd: pd.DataFrame, night: pd.DataFrame | None) -> list[str]:
     L = ["## 一、描述（只描述，不是規則）", ""]
-    groups = [(y, g) for y, g in dd.groupby("y")] + [(s, g) for s, g in dd[dd.y == "2026"].groupby("seg")]
-    L += ["期間 | 日數 | 跳空中位(絕對) | 第一段振幅 | 第二段振幅 | 全日振幅 | 09:00 前出全日高或低 | 10:00 前出全日高或低",
-          "---|---|---|---|---|---|---|---"]
+    # 分段只看 2026 年起（標籤加「2026 起」以免和規則表的全期分段混淆）
+    groups = [(y, g) for y, g in dd.groupby("y")] + [(f"2026 起 {s}", g) for s, g in dd[dd.y >= "2026"].groupby("seg")]
+    L += ["漲跌幅為絕對值中位數。", "",
+          "期間 | 日數 | 跳空 | 第一段漲跌 | 第二段漲跌 | 10:00→收盤漲跌 | 第一段振幅 | 第二段振幅 | 全日振幅 | 09:00 前出全日高或低 | 10:00 前出全日高或低",
+          "---|---|---|---|---|---|---|---|---|---|---"]
     for name, g in groups:
-        L.append(f"{name} | {len(g)} | {g.gap.abs().median():.2f}% | {g.rng1.median():.2f}% | {g.rng2.median():.2f}% | "
+        L.append(f"{name} | {len(g)} | {g.gap.abs().median():.2f}% | {g.r1.abs().median():.2f}% | {g.r2.abs().median():.2f}% | "
+                 f"{g.r3.abs().median():.2f}% | {g.rng1.median():.2f}% | {g.rng2.median():.2f}% | "
                  f"{g.rngd.median():.2f}% | {g.ext9.mean() * 100:.0f}% | {g.ext10.mean() * 100:.0f}%")
     L += ["", "相關係數 | " + " | ".join(n for n, _ in groups), "---|" + "---|" * len(groups)]
     for lab, a, b in (("跳空→第一段", "gap", "r1"), ("第一段→第二段", "r1", "r2"), ("第二段→10:00 到收盤", "r2", "r3"),
@@ -90,7 +93,7 @@ def describe(dd: pd.DataFrame, night: pd.DataFrame | None) -> list[str]:
     d2["gc"] = d2.gap.map(gap_cls)
     d2["fc"] = d2.r1g.map(first_cls)
     L += ["", "分格（第二段、09:00→收盤都以跳空方向計；格內：平均／正報酬比例／日數）", ""]
-    for name, g in [(y, g) for y, g in d2[d2.y >= "2024"].groupby("y")] + [(s, g) for s, g in d2[d2.y == "2026"].groupby("seg")]:
+    for name, g in [(y, g) for y, g in d2.groupby("y")] + [(f"2026 起 {s}", g) for s, g in d2[d2.y >= "2026"].groupby("seg")]:
         L += [f"### {name}", "", "跳空 | 第一段 | 第二段 | 09:00→收盤", "---|---|---|---"]
         for (gc, fc), x in g.groupby(["gc", "fc"]):
             L.append(f"{gc} | {fc} | {x.r2g.mean():+.2f}% / {(x.r2g > 0).mean() * 100:.0f}% / {len(x)} | "
@@ -98,9 +101,9 @@ def describe(dd: pd.DataFrame, night: pd.DataFrame | None) -> list[str]:
         L.append("")
     if night is not None and len(night):
         n = dd.merge(night, on="date", how="inner")
-        n = n[n.y >= "2026"].copy()
+        n = n.copy()
         n["nb"] = pd.cut(n.night_ret, [-99, -1, -0.3, 0.3, 1, 99], labels=["≤−1%", "−1～−0.3%", "±0.3%", "0.3～1%", "≥1%"])
-        L += ["### 夜盤（2026，夜盤收相對前日日盤收）", "",
+        L += [f"### 夜盤（{n.date.min()}～{n.date.max()}，夜盤收相對前日日盤收）", "",
               "夜盤報酬 | 日數 | 開盤相對夜盤收 | 第一段 | 09:00→收盤 | 09:00→收盤 與夜盤同向比例",
               "---|---|---|---|---|---"]
         for k, x in n.groupby("nb", observed=True):
@@ -164,7 +167,7 @@ def rule_orb15(s: dict, tp: float | None):
         k = j + 1
         entry = s["o"][k]
         stop = lo1 if d > 0 else hi1
-        if d * (entry - stop) <= 0:
+        if d * (entry - stop) <= 0:   # 進場價已越過停損（下一根開盤反向大跳）→ 不做
             return None
         px, why = sim(s, d, k, entry, stop, tp)
         return dict(d=d, t_in=s["hm"][k], entry=entry, stop=stop, exit=px, why=why, gap=g)
