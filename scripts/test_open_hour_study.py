@@ -87,6 +87,20 @@ def test_1r_target():
     assert r["why"] == "停利" and r["exit"] == 10320, r
 
 
+def test_addendum_mid_stop_and_tp():
+    # 區間 10100–10200 → 中點 10150；進 10210；停利 0.8% ＝ 10291.68
+    path = flat_then(10150, 10100, 10200, [10210, 10250, 10300, 10400])
+    s = day(path, 10000)
+    r = m.rule_breakout(s, 1.0, "09:45", False, "tp0.8", "mid")
+    assert r["stop"] == 10150 and r["why"] == "停利" and abs(r["exit"] - 10210 * 1.008) < 1e-6, r
+    path = flat_then(10150, 10100, 10200, [10210, 10220, 10140, 10400])   # 跌到 10140 → 中點停損
+    s = day(path, 10000)
+    r = m.rule_breakout(s, 1.0, "09:45", False, "收盤", "mid")
+    assert r["why"] == "停損" and r["exit"] == 10150, r
+    r = m.rule_breakout(s, 1.0, "09:45", False, "收盤")   # 現行停損 10100 沒碰到 → 收盤
+    assert r["why"] == "收盤" and r["exit"] == 10400, r
+
+
 def test_c_dip_entry_and_same_bar_stop():
     # 開 10200（+2%），第 3 根跌到 10140（回吐 30%＝10140）→ 進場，之後收高
     path = [10200, 10180, 10140, 10200, 10300] + [10300] * 295
