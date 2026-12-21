@@ -27,6 +27,10 @@ SPEC = ROOT / "docs" / "OPEN_HOUR_STUDY_SPEC.md"
 SPEC_SHA = "9c6ac0663a78822a0ae88e8cf24a4deaf2f49c5f7d9bde59015fe07bbe45d3f7"
 BF = ROOT / "data" / "backfill"
 OUT = ROOT / "output" / "open_hour_study"
+ADD1 = ROOT / "docs" / "OPEN_HOUR_STUDY_SPEC_ADDENDUM_1.md"
+ADD1_SHA = "a899762eae37c07ddf8ce19b6ac8b66d099748013a3976224fea69543373ac06"
+COMBOS = (("A-far-close", "far", "收盤"), ("A-far-tp", "far", "tp0.8"),
+          ("A-mid-close", "mid", "收盤"), ("A-mid-tp", "mid", "tp0.8"))
 SEEN_END, OLDTEST_END = "2026-08-20", "2026-12-18"
 COSTS = (5, 10)
 THRESH = (1.0, 0.5)
@@ -38,6 +42,8 @@ MIN_BARS = 200
 def check_spec():
     if hashlib.sha256(SPEC.read_bytes()).hexdigest() != SPEC_SHA:
         sys.exit("OPEN_HOUR_STUDY_SPEC.md 的 sha256 和寫定值不同，停止")
+    if hashlib.sha256(ADD1.read_bytes()).hexdigest() != ADD1_SHA:
+        sys.exit("OPEN_HOUR_STUDY_SPEC_ADDENDUM_1.md 的 sha256 和寫定值不同，停止")
 
 
 def third_wed(y: int, m: int) -> pd.Timestamp:
@@ -105,7 +111,7 @@ def run_trade(s: dict, d: int, k: int, entry: float, stop: float, exit_kind: str
     same_bar_from：C 規則的進場那根，進場後同根碰到停損就當作停損（不看停利）。"""
     h, l, o, c = s["h"], s["l"], s["o"], s["c"]
     risk = abs(entry - stop)
-    tgt = entry + d * risk if exit_kind == "1R" else None
+    tgt = entry + d * risk if exit_kind == "1R" else (entry * (1 + d * 0.008) if exit_kind == "tp0.8" else None)
     n = len(c)
     if same_bar_from is not None:
         j = same_bar_from
@@ -140,7 +146,7 @@ def retrace(s: dict, end: int) -> float:
     return (s["h"][:end].max() - O) / (P - O)
 
 
-def rule_breakout(s: dict, T: float | None, or_end: str, vol: bool, exit_kind: str):
+def rule_breakout(s: dict, T: float | None, or_end: str, vol: bool, exit_kind: str, stop_kind: str = "far"):
     """A / A-v / A0 / B。T=None 為 A0（不看跳空，雙向）。"""
     e = idx(s, or_end)
     last = idx(s, "12:01")
@@ -166,7 +172,7 @@ def rule_breakout(s: dict, T: float | None, or_end: str, vol: bool, exit_kind: s
                 return None   # 規格：第一次突破不符量能就不做（一天最多一筆、看第一根）
         k = j + 1
         entry = s["o"][k]
-        stop = lo if d > 0 else hi
+        stop = (lo if d > 0 else hi) if stop_kind == "far" else (hi + lo) / 2   # 附錄 1：mid＝區間中點
         if (d > 0 and entry <= stop) or (d < 0 and entry >= stop):
             return None
         px, why = run_trade(s, d, k, entry, stop, exit_kind)
@@ -195,25 +201,30 @@ def rule_dip(s: dict, T: float, exit_kind: str):
 
 def simulate(days: list[dict]) -> pd.DataFrame:
     rows = []
+
+    def add(s, name, T, ex, r):
+        if r is None:
+            return
+        pts = r["d"] * (r["exit"] - r["entry"])
+        rows.append(dict(date=s["date"], seg=seg_of(s["date"]), rule=name, T=T, exit_kind=ex,
+                         gap_pct=round(s["G"], 3), dir=r["d"], t_in=r["t_in"], entry=r["entry"],
+                         stop=r["stop"], exit=r["exit"], why=r["why"], pts=pts,
+                         risk_pct=abs(r["entry"] - r["stop"]) / r["entry"] * 100,
+                         **{f"ret{c}": (pts - c) / r["entry"] * 100 for c in COSTS}))
+
     for s in days:
         if s["skip"]:
             continue
         s["G"] = (s["o"][0] - s["P"]) / s["P"] * 100
         for ex in EXITS:
-            cases = [("A0", None, rule_breakout(s, None, "09:45", False, ex))]
+            add(s, "A0", None, ex, rule_breakout(s, None, "09:45", False, ex))
             for T in THRESH:
-                cases += [("A", T, rule_breakout(s, T, "09:45", False, ex)),
-                          ("A-v", T, rule_breakout(s, T, "09:45", True, ex)),
-                          ("B", T, rule_breakout(s, T, "09:15", False, ex)),
-                          ("C", T, rule_dip(s, T, ex))]
-            for name, T, r in cases:
-                if r is None:
-                    continue
-                pts = r["d"] * (r["exit"] - r["entry"])
-                rows.append(dict(date=s["date"], seg=seg_of(s["date"]), rule=name, T=T, exit_kind=ex,
-                                 gap_pct=round(s["G"], 3), dir=r["d"], t_in=r["t_in"], entry=r["entry"],
-                                 stop=r["stop"], exit=r["exit"], why=r["why"], pts=pts,
-                                 **{f"ret{c}": (pts - c) / r["entry"] * 100 for c in COSTS}))
+                add(s, "A", T, ex, rule_breakout(s, T, "09:45", False, ex))
+                add(s, "A-v", T, ex, rule_breakout(s, T, "09:45", True, ex))
+                add(s, "B", T, ex, rule_breakout(s, T, "09:15", False, ex))
+                add(s, "C", T, ex, rule_dip(s, T, ex))
+        for name, sk, ex in COMBOS:   # 附錄 1：A 規則 T=1.0% 的停損 × 出場組合（exit_kind 標「附錄1」，不混進主報表）
+            add(s, name, 1.0, "附錄1", rule_breakout(s, 1.0, "09:45", False, ex, sk))
     return pd.DataFrame(rows)
 
 
@@ -281,6 +292,18 @@ def report(tr: pd.DataFrame, n_days: int, span: str, skipped: dict, today_md: st
                  f"正報酬年度 {pos10}/{len(yrs)}（10 點）、{pos5}/{len(yrs)}（5 點）→ {'達門檻' if ok else '未達門檻'}")
     L += ["", "注意：「12-19 以後」目前只有 12/21，而 12/21 是這組假設的來源日，不算驗證；≤2026-08-20 這段以前的研究看過，"
           "這些規則雖是今天才定，「達門檻」只代表值得放進紙上執行器做影子紀錄，不是樣本外證明。"]
+    L += ["", "## 附錄 1：A 規則（T=1.0%）停損 × 出場組合（只描述，主要結果仍是上面的 A）", "",
+          "A-far＝區間另一端停損、A-mid＝區間中點停損；close＝收盤出場、tp＝停利 0.8%。≤2026-08-20 這段是挑參數用的資料，會高估。", "",
+          "組合 | 段 | 筆數 | 勝率 | 期望值(5點) | 期望值(10點) | 累計 | 最大回落 | 平均點數 | 最差單筆(5點) | 停損距離中位數",
+          "---|---|---|---|---|---|---|---|---|---|---"]
+    for name, _, _ in COMBOS:
+        for seg in ("全期", "≤2026-08-20", "08-21～12-18", "12-19 以後"):
+            g = tr[(tr.rule == name) & (tr.exit_kind == "附錄1")]
+            if seg != "全期":
+                g = g[g.seg == seg]
+            st = stats(g)
+            extra = (f" | {g.ret5.min():+.2f}% | {g.risk_pct.median():.2f}%" if st.get("n") else " | – | –")
+            L.append(f"{name} | {seg} | " + fmt(st) + extra)
     L += ["", "## 最近 15 筆（A、B、C，T=1.0%，收盤出場）", "",
           "日期 | 規則 | 跳空% | 方向 | 進場時間 | 進場 | 停損 | 出場 | 原因 | 點數",
           "---|---|---|---|---|---|---|---|---|---"]
