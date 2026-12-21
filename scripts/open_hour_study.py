@@ -10,7 +10,7 @@
 
 輸出：output/open_hour_study/summary.md、trades.csv（逐筆損益，沒有原始行情）。
 --today 會另外抓那天的大台（TX）tick 做走勢拆解（需要 FINMIND_TOKEN，與回補腳本相同讀法），
-結果寫在 summary.md 最前面；大台行情不存檔。
+結果寫在 summary.md 最前面。summary.md／trades.csv 含價格，output/open_hour_study/ 已列入 .gitignore，不要推上公開 repo。
 """
 from __future__ import annotations
 
@@ -257,26 +257,30 @@ def report(tr: pd.DataFrame, n_days: int, span: str, skipped: dict, today_md: st
             g = tr[(tr.rule == r) & (tr.exit_kind == "收盤") & (tr.seg == seg)
                    & ((tr["T"].isna()) if T is None else (tr["T"] == T))]
             L.append(f"{r} | {'–' if T is None else T} | {seg} | " + fmt(stats(g)))
-    L += ["", "## 逐年（收盤出場，期望值 5 點／筆數）", ""]
     years = sorted({d[:4] for d in tr.date}) if not tr.empty else []
-    L += ["規則 | T | " + " | ".join(years), "---|---" + "|---" * len(years)]
-    for r, T in keys:
-        cells = []
-        for y in years:
-            g = tr[(tr.rule == r) & (tr.exit_kind == "收盤") & (tr.date.str[:4] == y)
-                   & ((tr["T"].isna()) if T is None else (tr["T"] == T))]
-            st = stats(g)
-            cells.append(f"{st['ev5']:+.3f}% / {st['n']}" if st.get("n") else "– / 0")
-        L.append(f"{r} | {'–' if T is None else T} | " + " | ".join(cells))
+    for ex in EXITS:
+        L += ["", f"## 逐年（{ex}出場，期望值 5 點／10 點／筆數）", ""]
+        L += ["規則 | T | " + " | ".join(years), "---|---" + "|---" * len(years)]
+        for r, T in keys:
+            cells = []
+            for y in years:
+                g = tr[(tr.rule == r) & (tr.exit_kind == ex) & (tr.date.str[:4] == y)
+                       & ((tr["T"].isna()) if T is None else (tr["T"] == T))]
+                st = stats(g)
+                cells.append(f"{st['ev5']:+.3f}% / {st['ev10']:+.3f}% / {st['n']}" if st.get("n") else "– / 0")
+            L.append(f"{r} | {'–' if T is None else T} | " + " | ".join(cells))
     L += ["", "## 判讀（規格第四節，主要設定 A、T=1.0%、收盤出場；其他規則同門檻另列）", ""]
     for r in ("A", "A-v", "B", "C"):
         g = tr[(tr.rule == r) & (tr["T"] == 1.0) & (tr.exit_kind == "收盤")]
         st = stats(g)
         yrs = sorted({d[:4] for d in g.date}) if not g.empty else []
-        pos = sum(1 for y in yrs if stats(g[g.date.str[:4] == y]).get("ev5", -1) > 0)
-        ok = st.get("n", 0) >= 30 and st.get("ev10", -1) > 0 and pos > len(yrs) / 2
-        L.append(f"- {r}：筆數 {st.get('n', 0)}、10 點期望值 "
-                 f"{st.get('ev10', float('nan')):+.3f}%、正報酬年度 {pos}/{len(yrs)} → {'達門檻' if ok else '未達門檻'}")
+        pos5 = sum(1 for y in yrs if stats(g[g.date.str[:4] == y]).get("ev5", -1) > 0)
+        pos10 = sum(1 for y in yrs if stats(g[g.date.str[:4] == y]).get("ev10", -1) > 0)
+        ok = st.get("n", 0) >= 30 and st.get("ev10", -1) > 0 and pos10 > len(yrs) / 2
+        L.append(f"- {r}：筆數 {st.get('n', 0)}、10 點期望值 {st.get('ev10', float('nan')):+.3f}%、"
+                 f"正報酬年度 {pos10}/{len(yrs)}（10 點）、{pos5}/{len(yrs)}（5 點）→ {'達門檻' if ok else '未達門檻'}")
+    L += ["", "注意：「12-19 以後」目前只有 12/21，而 12/21 是這組假設的來源日，不算驗證；≤2026-08-20 這段以前的研究看過，"
+          "這些規則雖是今天才定，「達門檻」只代表值得放進紙上執行器做影子紀錄，不是樣本外證明。"]
     L += ["", "## 最近 15 筆（A、B、C，T=1.0%，收盤出場）", "",
           "日期 | 規則 | 跳空% | 方向 | 進場時間 | 進場 | 停損 | 出場 | 原因 | 點數",
           "---|---|---|---|---|---|---|---|---|---"]
@@ -351,7 +355,7 @@ def today_breakdown(date: str) -> str:
     for k, x in g.groupby("bucket"):
         L.append(f"{k} | {x.open.iloc[0]:.0f} | {x.high.max():.0f} | {x.low.min():.0f} | {x.close.iloc[-1]:.0f} | "
                  f"{x.volume.sum():.0f} | {x.close.iloc[-1] - P:+.0f}")
-    L += ["", "其後每 30 分收盤：" + "、".join(
+    L += ["", "其後每 30 分（標籤為區間起點，數字為該 30 分最後一根收盤）：" + "、".join(
         f"{k} {x.close.iloc[-1]:.0f}" for k, x in day[day.hm >= "10:15"].assign(
             b=lambda z: pd.to_datetime(z.ts).dt.floor("30min").dt.strftime("%H:%M")).groupby("b"))]
     # 背景：外資期貨未平倉、美股
@@ -387,7 +391,8 @@ def main():
     check_spec()
     if a.local:
         b = pd.read_parquet(ROOT / "data" / "all_bars.parquet").reset_index()
-        tdays = None
+        # 本地沒有交易日清單：用過濾前出現過的所有日期，讓不足 200 根被剔除的日子仍算「前一日缺資料」
+        tdays = sorted(b["date"].astype(str).unique())
     else:
         b = pd.read_parquet(BF / "mtx_bars.parquet")
         b = b[b.session == "day"].rename(columns={"trade_date": "date"})
@@ -396,12 +401,20 @@ def main():
     days = load_days(b, tdays)
     skipped = pd.Series([s["skip"] for s in days if s["skip"]]).value_counts().to_dict() if days else {}
     tr = simulate(days)
-    today_md = today_breakdown(a.today) if a.today else ""
     OUT.mkdir(parents=True, exist_ok=True)
     sub = OUT / ("local" if a.local else "")
     sub.mkdir(parents=True, exist_ok=True)
     tr.to_csv(sub / "trades.csv", index=False)
-    md = report(tr, sum(1 for s in days if not s["skip"]), f"{days[0]['date']} ～ {days[-1]['date']}", skipped, today_md)
+    span = f"{days[0]['date']} ～ {days[-1]['date']}"
+    n_eval = sum(1 for s in days if not s["skip"])
+    (sub / "summary.md").write_text(report(tr, n_eval, span, skipped, ""))   # 先寫回測，拆解失敗也不會丟
+    today_md = ""
+    if a.today:
+        try:
+            today_md = today_breakdown(a.today)
+        except Exception as e:  # noqa: BLE001
+            today_md = f"## {a.today} 大台走勢拆解\n\n抓取或整理失敗：{type(e).__name__}（回測結果不受影響）"
+    md = report(tr, n_eval, span, skipped, today_md)
     (sub / "summary.md").write_text(md)
     print(md)
 
