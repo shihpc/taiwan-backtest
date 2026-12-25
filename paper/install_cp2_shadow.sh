@@ -26,13 +26,32 @@ done
 say() { echo "== $*"; }
 command -v crontab >/dev/null || { echo "主機沒有 crontab 指令；未寫入任何檔" >&2; exit 6; }
 
-strip_block() { sed '/^# BEGIN cp2-shadow/,/^# END cp2-shadow/d'; }
-check_markers() {  # 標記不成對就停，不改 crontab
-  local cur="$1" nb ne
-  nb="$(printf '%s\n' "$cur" | grep -c '^# BEGIN cp2-shadow' || true)"
-  ne="$(printf '%s\n' "$cur" | grep -c '^# END cp2-shadow' || true)"
+# 標記要整行相符：BEGIN 行以「# BEGIN cp2-shadow（」開頭、END 行恰為「# END cp2-shadow」，不會誤認別的區段
+BEGIN_RE='^# BEGIN cp2-shadow（'
+END_RE='^# END cp2-shadow$'
+strip_block() { sed "/$BEGIN_RE/,/$END_RE/d"; }
+read_crontab() {  # 讀目前 crontab 到變數 current；「沒有 crontab」當成空的，其他失敗就停
+  local out rc=0
+  out="$(crontab -l 2>&1)" || rc=$?
+  if [ "$rc" != 0 ]; then
+    if printf '%s' "$out" | grep -qi 'no crontab'; then current=""; return 0; fi
+    echo "讀不到目前的 crontab（crontab -l 失敗），未改動任何東西" >&2; exit 6
+  fi
+  current="$out"
+}
+check_markers() {  # 標記不成對、重複、或 END 在 BEGIN 前面就停，不改 crontab
+  local cur="$1" nb ne lb le
+  nb="$(printf '%s\n' "$cur" | grep -c "$BEGIN_RE" || true)"
+  ne="$(printf '%s\n' "$cur" | grep -c "$END_RE" || true)"
   if [ "$nb" != "$ne" ] || [ "$nb" -gt 1 ]; then
     echo "crontab 裡 cp2-shadow 的 BEGIN/END 標記不成對（BEGIN $nb、END $ne），請手動整理；未改動 crontab" >&2; exit 6
+  fi
+  if [ "$nb" = 1 ]; then
+    lb="$(printf '%s\n' "$cur" | grep -n "$BEGIN_RE" | cut -d: -f1)"
+    le="$(printf '%s\n' "$cur" | grep -n "$END_RE" | cut -d: -f1)"
+    if [ "$le" -le "$lb" ]; then
+      echo "crontab 裡 cp2-shadow 的 END 在 BEGIN 前面，請手動整理；未改動 crontab" >&2; exit 6
+    fi
   fi
 }
 backup_crontab() {
@@ -44,9 +63,9 @@ backup_crontab() {
 }
 
 if [ "$UNINSTALL" = 1 ]; then
-  current="$(crontab -l 2>/dev/null || true)"
+  read_crontab
   check_markers "$current"
-  if ! printf '%s\n' "$current" | grep -q '^# BEGIN cp2-shadow'; then echo "crontab 裡沒有 cp2-shadow 區段，沒有東西要移除"; exit 0; fi
+  if ! printf '%s\n' "$current" | grep -q "$BEGIN_RE"; then echo "crontab 裡沒有 cp2-shadow 區段，沒有東西要移除"; exit 0; fi
   backup_crontab "$current"
   printf '%s\n' "$current" | strip_block | crontab -
   echo "已移除 cp2-shadow 的 cron；帳冊檔（paper/cp2_*.csv）與包裝腳本沒有刪"
@@ -84,6 +103,19 @@ TOKLEN="$( ( set +u; set -a; . "$PAPER_ENV" >/dev/null 2>&1; printf '%s' "${FINM
 [ "$TOKLEN" -gt 0 ] || { echo "$PAPER_ENV 裡沒有 FINMIND_TOKEN" >&2; exit 3; }
 echo "   有 token（值不印出，長度 $TOKLEN）"
 
+# ── 2b. 先看 crontab 能不能安全改；不行就在寫任何檔之前停下 ──
+tz_conflict() {  # 區段外若有不同時區的 TZ／CRON_TZ 設定，cron 實作行為不一，停下來讓人看
+  local others="$1" tzlines
+  tzlines="$(printf '%s\n' "$others" | grep -E '^[[:space:]]*(CRON_TZ|TZ)[[:space:]]*=' | grep -vxF "${CRON_TZ_LINE}" | grep -vx "TZ=${CRON_TZ_LINE#CRON_TZ=}" || true)"
+  if [ -n "$tzlines" ]; then
+    echo "crontab 已有其他時區設定，會影響本區段的執行時間；請先確認後再裝。未改動 crontab：" >&2
+    printf '%s\n' "$tzlines" | sed 's/^/  /' >&2; exit 6
+  fi
+}
+read_crontab
+check_markers "$current"
+tz_conflict "$(printf '%s\n' "$current" | strip_block)"
+
 # ── 3. 離線測試 ──
 say "3. 測試：python3 paper/test_cp2_shadow.py"
 if ! ( cd "$REPO_DIR" && python3 paper/test_cp2_shadow.py ) 2>&1 | tail -1; then
@@ -103,8 +135,9 @@ set -a; . "\$PAPER_ENV"; set +a
 mask() { sed -u -E 's/(token=)[^&[:space:]"'"'"']+/\1***/g'; }
 {
   echo "[\$(date -u +%FT%TZ)] cp2 shadow 開始"
-  cd "\$REPO_DIR" && flock -n /tmp/cp2-shadow.lock python3 -u paper/cp2_shadow.py run
+  cd "\$REPO_DIR" && flock -n -E 75 /tmp/cp2-shadow.lock python3 -u paper/cp2_shadow.py run
   rc=\$?
+  [ "\$rc" = 75 ] && echo "另一個 cp2 影子紀錄正在跑，這次略過"
   echo "[\$(date -u +%FT%TZ)] cp2 shadow 結束 rc=\$rc"
   exit \$rc
 } 2>&1 | mask >> "\$LOG"
@@ -131,15 +164,10 @@ BLOCK="# BEGIN cp2-shadow（install_cp2_shadow.sh 產生；台北 23:20、一到
 $CRON_TZ_LINE
 $WHEN * * 1-5 $WRAPPER
 # END cp2-shadow"
-current="$(crontab -l 2>/dev/null || true)"
+read_crontab
 check_markers "$current"
 others="$(printf '%s\n' "$current" | strip_block)"
-# 區段外若有不同時區的 TZ／CRON_TZ 設定，cron 實作行為不一，停下來讓人看
-tzlines="$(printf '%s\n' "$others" | grep -E '^[[:space:]]*(CRON_TZ|TZ)[[:space:]]*=' | grep -vxF "${CRON_TZ_LINE}" | grep -vx "TZ=${CRON_TZ_LINE#CRON_TZ=}" || true)"
-if [ -n "$tzlines" ]; then
-  echo "crontab 已有其他時區設定，會影響本區段的執行時間；請先確認後再裝。未改動 crontab：" >&2
-  printf '%s\n' "$tzlines" | sed 's/^/  /' >&2; exit 6
-fi
+tz_conflict "$others"
 backup_crontab "$current"
 { [ -n "$others" ] && printf '%s\n' "$others"; printf '%s\n' "$BLOCK"; } | crontab -
 echo "   $TZNOTE"

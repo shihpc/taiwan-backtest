@@ -110,6 +110,36 @@ def test_stop_tick_level():
     assert tr["why"] == "時間" and tr["pts"] == 8
 
 
+def test_stop_exactly_at_price_and_float_edges():
+    # 進多 10000，停損剛好 9980；成交 9980 就出場。進空 10000，停損 10020；成交 10020 就出場。
+    tail = [("13:38:59", 10000), ("13:39:00", 10000), ("13:40:00", 9980), ("13:44:00", 10050)]
+    _, tr = ev("2026-12-28", base("2026-12-28", 9990, tail), prev_row(close=9900.0))
+    assert tr["d"] == 1 and tr["why"] == "停損" and tr["exit"] == 9980
+    tail = [("13:38:59", 10000), ("13:39:00", 10000), ("13:40:00", 10020), ("13:44:00", 9950)]
+    _, tr = ev("2026-12-28", base("2026-12-28", 10010, tail), prev_row(close=10110.0))
+    assert tr["d"] == -1 and tr["why"] == "停損" and tr["exit"] == 10020
+    tail = [("13:38:59", 10000), ("13:39:00", 10000), ("13:40:00", 10019), ("13:44:00", 9950)]
+    _, tr = ev("2026-12-28", base("2026-12-28", 10010, tail), prev_row(close=10110.0))
+    assert tr["why"] == "時間" and tr["pts"] == 50
+    # 剛好 −9.00%（浮點算出來是 −8.999…）也要排除；剛好 ±1.00% 要做
+    def one(px):
+        return ev("2026-12-28", base("2026-12-28", 10000, [("13:38:30", px), ("13:39:00", px), ("13:44:00", px)]))
+    assert one(9100)[0]["status"] == "排除：接近漲跌停" and one(9101)[1] is not None
+    assert one(10100)[1] is not None and one(9900)[1] is not None and one(9901)[1] is None
+
+
+def test_contract_by_volume_quantity_field_and_date_filter():
+    rows = (tk("2026-12-28", [("09:00:00", 100)], "202701", vol=100)
+            + tk("2026-12-28", [("09:00:00", 200), ("09:01:00", 201), ("09:02:00", 202)], "202702", vol=1))
+    assert m.day_ticks(rows)[0] == "202701"                       # 看成交量，不是筆數
+    q = [dict(date="2026-12-28 09:00:00", contract_date="202701", price=1, quantity=1),
+         dict(date="2026-12-28 09:00:00", contract_date="202702", price=2, quantity=5)]
+    assert m.day_ticks(q)[0] == "202702"                          # FinMind 有時叫 quantity
+    mixed = tk("2026-12-28", [("09:00:00", 100)]) + tk("2026-12-29", [("09:00:00", 999)], vol=50)
+    assert m.day_ticks(mixed, "2026-12-28")[2] == [100.0]         # 別的日期的成交不收
+    assert m.day_ticks(mixed, "2026-12-27") is None
+
+
 def test_delay_missing_leaves_blank():
     tail = [("13:38:59", 10150), ("13:39:00", 10152), ("13:44:00", 10170)]       # :02 之後那一分鐘沒有成交
     _, tr = ev("2026-12-28", base("2026-12-28", 10100, tail))
@@ -187,7 +217,7 @@ def test_run_end_to_end_idempotent():
     def body(td):
         days, ticks = world()
         calls = []
-        md = m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, ticks, calls), token="x")
+        md = m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, ticks, calls), token="x", cal=None)
         drows, lrows = m.read_csv(td / "cp2_days.csv"), m.read_csv(td / "cp2_ledger.csv")
         assert [r["date"] for r in drows] == ["2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29"]
         assert [r["status"] for r in drows] == ["取 P 用", "交易", "無訊號", "交易"]
@@ -197,7 +227,7 @@ def test_run_end_to_end_idempotent():
         assert ("TaiwanFuturesTick", "2026-12-23") not in calls            # 只抓取 P 那天與之後
         # 重跑：不重抓已記的日子、不增加列
         calls.clear()
-        m.run(now=at("2026-12-30 09:00"), getter=getter_for(days, ticks, calls), token="x")
+        m.run(now=at("2026-12-30 09:00"), getter=getter_for(days, ticks, calls), token="x", cal=None)
         assert [c for c in calls if c[0] == "TaiwanFuturesTick"] == []
         assert len(m.read_csv(td / "cp2_days.csv")) == 4 and len(m.read_csv(td / "cp2_ledger.csv")) == 2
     with_dir(body)
@@ -207,14 +237,14 @@ def test_run_waits_for_close_and_for_ticks():
     def body(td):
         days, ticks = world()
         # 12/25 當天 13:50：日盤還沒過 15:00 → 只記取 P 那天
-        m.run(now=at("2026-12-25 13:50"), getter=getter_for(days[:3], ticks), token="x")
+        m.run(now=at("2026-12-25 13:50"), getter=getter_for(days[:3], ticks), token="x", cal=None)
         assert [r["date"] for r in m.read_csv(td / "cp2_days.csv")] == ["2026-12-24"]
         # 12/28 的逐筆還沒發布 → 停在 12/28，12/29 也不先記
         late = {k: v for k, v in ticks.items() if k != "2026-12-28"}
-        m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, late), token="x")
+        m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, late), token="x", cal=None)
         assert [r["date"] for r in m.read_csv(td / "cp2_days.csv")] == ["2026-12-24", "2026-12-25"]
         # 之後補上 → 依序補齊
-        m.run(now=at("2026-12-30 23:20"), getter=getter_for(days, ticks), token="x")
+        m.run(now=at("2026-12-30 23:20"), getter=getter_for(days, ticks), token="x", cal=None)
         assert [r["status"] for r in m.read_csv(td / "cp2_days.csv")] == ["取 P 用", "交易", "無訊號", "交易"]
     with_dir(body)
 
@@ -223,10 +253,104 @@ def test_run_stale_day_marked_missing_and_next_day_excluded():
     def body(td):
         days, ticks = world()
         late = {k: v for k, v in ticks.items() if k != "2026-12-28"}
-        m.run(now=at("2027-01-06 23:20"), getter=getter_for(days, late), token="x")     # 12/28 已超過 7 天
+        m.run(now=at("2027-01-06 23:20"), getter=getter_for(days, late), token="x", cal=None)     # 12/28 已超過 7 天
         rows = m.read_csv(td / "cp2_days.csv")
         assert [r["status"] for r in rows] == ["取 P 用", "交易", "缺資料", "排除：前一日缺資料"]
         assert len(m.read_csv(td / "cp2_ledger.csv")) == 1
+    with_dir(body)
+
+
+def test_stale_boundary_and_partial_ticks():
+    def body(td):
+        days, ticks = world()
+        late = {k: v for k, v in ticks.items() if k != "2026-12-28"}
+        m.run(now=at("2027-01-04 23:20"), getter=getter_for(days, late), token="x", cal=None)   # 剛好 7 天：還不算過期
+        assert [r["date"] for r in m.read_csv(td / "cp2_days.csv")] == ["2026-12-24", "2026-12-25"]
+        m.run(now=at("2027-01-05 23:20"), getter=getter_for(days, late), token="x", cal=None)   # 第 8 天：記缺資料
+        assert [r["status"] for r in m.read_csv(td / "cp2_days.csv")][2] == "缺資料"
+    with_dir(body)
+
+    def body2(td):
+        days, ticks = world()
+        part = dict(ticks)
+        part["2026-12-28"] = tk("2026-12-28", [("08:45:00", 10190), ("11:00:00", 10200)])       # 只到上午
+        m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, part), token="x", cal=None)
+        assert [r["date"] for r in m.read_csv(td / "cp2_days.csv")] == ["2026-12-24", "2026-12-25"]   # 停在 12/28
+        m.run(now=at("2026-12-30 23:20"), getter=getter_for(days, ticks), token="x", cal=None)  # 補齊後照常
+        assert [r["status"] for r in m.read_csv(td / "cp2_days.csv")] == ["取 P 用", "交易", "無訊號", "交易"]
+    with_dir(body2)
+
+    def body3(td):
+        days, ticks = world()
+        part = dict(ticks)
+        part["2026-12-28"] = tk("2026-12-28", [("08:45:00", 10190), ("11:00:00", 10200)])
+        m.run(now=at("2027-01-06 23:20"), getter=getter_for(days, part), token="x", cal=None)   # 超過 7 天仍只到上午 → 照實記
+        assert [r["status"] for r in m.read_csv(td / "cp2_days.csv")] == ["取 P 用", "交易", "排除：缺尾盤成交", "排除：前一日缺 13:44"]
+    with_dir(body3)
+
+
+class Cal:
+    def __init__(self, closed):
+        self.closed = set(closed)
+
+    def is_holiday(self, d):
+        return d in self.closed
+
+
+def test_gap_in_trading_day_list():
+    assert m.missing_between("2026-12-25", "2026-12-28", None) == []                 # 只隔週末
+    assert m.missing_between("2026-12-25", "2026-12-29", None) == ["2026-12-28"]
+    assert m.missing_between("2026-12-25", "2026-12-29", Cal(["2026-12-28"])) == []  # 12/28 休市
+
+    def body(td):
+        days, ticks = world()
+        gap = [d for d in days if d != "2026-12-28"]                 # 交易日清單漏了 12/28
+        m.run(now=at("2026-12-29 23:20"), getter=getter_for(gap, ticks), token="x", cal=None)
+        rows = m.read_csv(td / "cp2_days.csv")
+        assert [(r["date"], r["status"]) for r in rows][-1] == ("2026-12-29", "排除：前一日缺資料")
+        assert len(m.read_csv(td / "cp2_ledger.csv")) == 1           # 不拿 12/25 的收盤當 12/29 的 P
+        m.run(now=at("2026-12-30 23:20"), getter=getter_for(days, ticks), token="x", cal=None)   # 12/28 後來才出現
+        assert [r["date"] for r in m.read_csv(td / "cp2_days.csv")] == ["2026-12-24", "2026-12-25", "2026-12-29"]
+    with_dir(body)
+
+    def body2(td):
+        days, ticks = world()
+        gap = [d for d in days if d != "2026-12-28"]
+        m.run(now=at("2026-12-29 23:20"), getter=getter_for(gap, ticks), token="x", cal=Cal(["2026-12-28"]))
+        rows = m.read_csv(td / "cp2_days.csv")
+        assert rows[-1]["status"] in ("交易", "無訊號") and float(rows[-1]["R"]) < 0   # 12/28 真的休市 → 用 12/25 收盤
+    with_dir(body2)
+
+
+def test_crash_between_ledger_and_days_no_loss_no_duplicate():
+    def body(td):
+        days, ticks = world()
+        real = m.append_csv
+
+        def boom(path, cols, row):
+            if path.name == "cp2_days.csv" and row.get("date") == "2026-12-25":
+                raise OSError("disk full")
+            real(path, cols, row)
+        m.append_csv = boom
+        try:
+            try:
+                m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, ticks), token="x", cal=None)
+                raise AssertionError("應該中斷")
+            except OSError:
+                pass
+        finally:
+            m.append_csv = real
+        assert len(m.read_csv(td / "cp2_ledger.csv")) == 1 and len(m.read_csv(td / "cp2_days.csv")) == 1
+        m.run(now=at("2026-12-29 23:25"), getter=getter_for(days, ticks), token="x", cal=None)
+        assert [r["date"] for r in m.read_csv(td / "cp2_ledger.csv")] == ["2026-12-25", "2026-12-29"]   # 不重複、不遺漏
+        assert [r["status"] for r in m.read_csv(td / "cp2_days.csv")] == ["取 P 用", "交易", "無訊號", "交易"]
+        # 反過來：當日紀錄說有交易、交易帳卻沒有 → 停下不寫
+        (td / "cp2_ledger.csv").write_text(",".join(m.LEDGER_COLS) + "\n", encoding="utf-8")
+        try:
+            m.run(now=at("2026-12-30 23:20"), getter=getter_for(days, ticks), token="x", cal=None)
+            raise AssertionError("應該停下")
+        except SystemExit as e:
+            assert "帳冊不一致" in str(e)
     with_dir(body)
 
 
@@ -254,6 +378,21 @@ def test_judge():
     assert m.judge(tr, "2027-06-01")[0] == "通過"
     old = fake_trades(40, [30], start="2026-10-01")
     assert m.judge([r for r in old if r["date"] < m.FWD_START], "2027-01-01")[0] == "累積中"
+
+
+def test_judge_boundaries():
+    assert m.judge(fake_trades(30, [5]), "2027-03-01")[0] == "未通過"                 # 扣 5 點剛好 0 → 不算 >0
+    v, lines = m.judge(fake_trades(30, [30], pts_dl=[7]), "2027-03-01")              # 延遲版扣 5 點 +2 → 過（成本是 5 不是 10）
+    assert v == "通過" and "+2.0" in lines[3]
+    assert m.judge(fake_trades(30, [40, 0]), "2027-03-01")[0] == "通過"               # 勝率剛好 50% → 過
+    # 期限：只算 2027-06-30（含）以前的交易
+    tr = fake_trades(29, [30]) + [dict(date="2027-06-30", pts="30", pts_dl="30")]
+    assert m.judge(tr, "2027-07-05")[0] == "通過"
+    tr = fake_trades(29, [30]) + [dict(date="2027-07-01", pts="30", pts_dl="30")]
+    assert m.judge(tr, "2027-07-05")[0] == "不可判定" and m.judge(tr, "2027-06-30")[0] == "累積中"
+    # 同一天重複的列只算一次
+    dup = fake_trades(29, [30]) + fake_trades(1, [30])
+    assert m.judge(dup, "2027-03-01")[0] == "累積中"
 
 
 def test_stats_drawdown():

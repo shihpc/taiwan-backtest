@@ -41,4 +41,4 @@ CRON_TZ=Asia/Taipei
 - 看結果：`cat ~/taiwan-backtest/paper/cp2_summary.md`；手動補跑：`~/.local/bin/cp2_shadow_cron.sh`。
 - 輸出 `cp2_days.csv`（每個交易日一列）、`cp2_ledger.csv`（每筆交易一列）、`cp2_summary.md`，都在 .gitignore，不推公開 repo。
 - 判定：2026-12-25 起最早的 30 筆，四項門檻寫在規格第六節；未滿 30 筆只顯示累計。
-- 測試：`python3 paper/test_cp2_shadow.py`（合成逐筆、假 FinMind，不連網）。
+- 測試：`python3 paper/test_cp2_shadow.py`（合成逐筆、假 FinMind，不連網）；安裝腳本 `bash paper/test_install_cp2_shadow.sh`（假 crontab、暫存 HOME）。

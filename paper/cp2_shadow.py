@@ -23,10 +23,12 @@ from zoneinfo import ZoneInfo
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "walkforward"))
 import backfill_market_data as bf  # noqa: E402  共用 FinMind 連線（token 走標頭、錯誤不印網址）
+import twse_holidays  # noqa: E402  家族休市行事曆（讀不到就只排週末）
 
 SPEC = HERE / "cp2-shadow-spec.md"
-SPEC_SHA = "0002d18d29e8833b90df3e9031f897136e2eeb160001f1db93440d8868138107"
+SPEC_SHA = "f8e0a0341e6182303960b448e58f890811a70bcc20ff3d679e0ca32601d051c3"
 TPE = ZoneInfo("Asia/Taipei")
 
 FWD_START = "2026-12-25"   # 前推起點；前一個交易日只用來取 P
@@ -38,6 +40,8 @@ COSTS = (5, 10)
 DAY_START, DAY_END = "08:45:00", "13:44:59"
 STALE_DAYS = 7             # 超過這麼多天還沒有逐筆資料，記為缺資料後往下走
 READY_HM = (15, 0)         # 當天台北 15:00 以後才處理當天（日盤已收）
+EPS = 1e-9                 # 門檻比較的浮點容差（剛好 1.0%、9.0% 不因浮點誤差落到另一邊）
+_UNSET = object()
 
 DAY_COLS = ["date", "contract", "n_ticks", "close", "close_t", "status", "R", "sig_px", "px_1339", "px_1344"]
 LEDGER_COLS = ["date", "contract", "d", "P", "sig_px", "R", "entry", "entry_t", "exit", "exit_t", "why", "pts",
@@ -64,8 +68,9 @@ def is_settle(date: str) -> bool:
 
 
 # ---------------- 逐筆 ----------------
-def day_ticks(rows: list) -> tuple[str, list[str], list[float]] | None:
-    """回傳（合約、時間 HH:MM:SS 清單、價格清單），只含日盤量最大的單月合約；沒有日盤成交回 None。"""
+def day_ticks(rows: list, date: str | None = None) -> tuple[str, list[str], list[float]] | None:
+    """回傳（合約、時間 HH:MM:SS 清單、價格清單），只含日盤量最大的單月合約；沒有日盤成交回 None。
+    有給 date 時只收時間戳日期等於 date 的成交。"""
     by: dict[str, list] = {}
     for k, r in enumerate(rows):
         c = str(r.get("contract_date", ""))
@@ -74,6 +79,8 @@ def day_ticks(rows: list) -> tuple[str, list[str], list[float]] | None:
         raw = str(r.get("date", ""))
         if len(raw) < 19:
             raise ValueError("逐筆資料缺少完整時間戳，停止")
+        if date is not None and raw[:10] != date:
+            continue
         t = raw[11:19]
         if not (DAY_START <= t <= DAY_END):
             continue
@@ -116,7 +123,7 @@ def simulate(t: list[str], px: list[float], d: int, i_in: int, i_out: int) -> di
     entry = px[i_in]
     stop = entry * (1 - d * STOP_PCT / 100)
     for j in range(i_in + 1, i_out):
-        if (d > 0 and px[j] <= stop) or (d < 0 and px[j] >= stop):
+        if (d > 0 and px[j] <= stop + 1e-6) or (d < 0 and px[j] >= stop - 1e-6):   # 剛好到價也算（浮點容差）
             return dict(entry=entry, entry_t=t[i_in], exit=px[j], exit_t=t[j], why="停損", pts=d * (px[j] - entry))
     return dict(entry=entry, entry_t=t[i_in], exit=px[i_out], exit_t=t[i_out], why="時間", pts=d * (px[i_out] - entry))
 
@@ -158,9 +165,9 @@ def evaluate(date: str, ticks, prev: dict | None, prev_is_adjacent: bool) -> tup
     P = float(prev["close"])
     R = (px[i_sig] / P - 1) * 100
     day["R"] = R
-    if abs(R) < THR:
+    if abs(R) < THR - EPS:
         return out("無訊號")
-    if abs(R) >= LIMIT_R:
+    if abs(R) >= LIMIT_R - EPS:
         return out("排除：接近漲跌停")
     d = 1 if R > 0 else -1
     tr = dict(date=date, contract=contract, d=d, P=P, sig_px=px[i_sig], R=R, **simulate(t, px, d, i_in, i_out))
@@ -206,49 +213,81 @@ def trading_days(token: str, today: dt.date, getter=None) -> list[str]:
 
 def fetch_ticks(token: str, date: str, getter=None):
     rows = bf.api_get(dict(dataset="TaiwanFuturesTick", data_id="MTX", start_date=date), token, getter=getter)
-    return day_ticks(rows)
+    return day_ticks(rows, date)
 
 
-def run(now: dt.datetime | None = None, getter=None, token: str | None = None) -> str:
+def missing_between(prev: str, date: str, cal) -> list[str]:
+    """prev 與 date 之間（不含兩端）看起來應該開市、卻沒有紀錄的日子。cal 讀不到時只排週末。"""
+    out = []
+    d = dt.date.fromisoformat(prev) + dt.timedelta(days=1)
+    end = dt.date.fromisoformat(date)
+    while d < end:
+        if d.weekday() < 5 and not (cal is not None and cal.is_holiday(str(d))):
+            out.append(str(d))
+        d += dt.timedelta(days=1)
+    return out
+
+
+def run(now: dt.datetime | None = None, getter=None, token: str | None = None, cal=_UNSET) -> str:
     now = now or dt.datetime.now(TPE)
     token = token or bf.load_token()
+    if cal is _UNSET:
+        cal = twse_holidays.load()
     od = outdir()
     od.mkdir(parents=True, exist_ok=True)
     days_path, ledger_path = od / "cp2_days.csv", od / "cp2_ledger.csv"
+    done = {r["date"]: r for r in read_csv(days_path)}
+    booked = {r["date"] for r in read_csv(ledger_path)}
+    lost = sorted(d for d, r in done.items() if r["status"] == "交易" and d not in booked)
+    if lost:
+        sys.exit(f"帳冊不一致：{lost} 在 cp2_days.csv 記為交易，但 cp2_ledger.csv 沒有這一筆；請先檢查，未寫入任何資料")
     tdays = trading_days(token, now.date(), getter)
     before = [d for d in tdays if d < FWD_START]
     if not before:
         sys.exit("找不到前推起點之前的交易日，停止")
     todo = [before[-1]] + [d for d in tdays if d >= FWD_START]
-    done = {r["date"]: r for r in read_csv(days_path)}
+    last = max(done) if done else ""
     for k, d in enumerate(todo):
         if d in done:
+            continue
+        if d < last:
+            print(f"{d} 在交易日清單裡比已記的 {last} 還早才出現，不回頭補記")
             continue
         dd = dt.date.fromisoformat(d)
         ready = dt.datetime(dd.year, dd.month, dd.day, *READY_HM, tzinfo=TPE)
         if now < ready:
             print(f"{d} 日盤還沒收完，這次先不記")
             break
+        stale = (now.date() - dd).days > STALE_DAYS
         ticks = fetch_ticks(token, d, getter)
         if ticks is None:
-            if (now.date() - dd).days > STALE_DAYS:
+            if stale:
                 row = dict(date=d, status="缺資料")
                 append_csv(days_path, DAY_COLS, row)
-                done[d] = row
+                done[d] = {c: row.get(c, "") for c in DAY_COLS}
+                last = d
                 print(f"{d} 超過 {STALE_DAYS} 天仍沒有逐筆資料，記為缺資料")
                 continue
             print(f"{d} 逐筆資料還沒發布，停在這一天，下次再補")
+            break
+        if not stale and ticks[1][-1] < "13:44:00" and not is_settle(d):
+            print(f"{d} 逐筆只到 {ticks[1][-1]}，尾盤還沒到齊，停在這一天，下次再補")
             break
         if k == 0:
             contract, t, px = ticks
             row = dict(date=d, contract=contract, n_ticks=len(t), close=px[-1], close_t=t[-1], status="取 P 用")
             tr = None
         else:
-            row, tr = evaluate(d, ticks, done.get(todo[k - 1]), True)
+            prev = done.get(todo[k - 1])
+            adjacent = prev is not None and not missing_between(todo[k - 1], d, cal)
+            row, tr = evaluate(d, ticks, prev, adjacent)
+        # 先寫交易帳、再寫當日紀錄：中途當掉時，下次會重算這一天，而交易帳已有這一天就不再重複寫
+        if tr and d not in booked:
+            append_csv(ledger_path, LEDGER_COLS, tr)
+            booked.add(d)
         append_csv(days_path, DAY_COLS, row)
         done[d] = {c: row.get(c, "") for c in DAY_COLS}
-        if tr:
-            append_csv(ledger_path, LEDGER_COLS, tr)
+        last = d
         print(f"{d} {row['status']}" + (f"｜{'多' if tr['d'] > 0 else '空'} {tr['entry']:.0f}→{tr['exit']:.0f}（{tr['why']}）{tr['pts']:+.0f} 點" if tr else ""))
     return report(now)
 
@@ -280,9 +319,19 @@ def fmt(st: dict) -> str:
             f"｜最差 {st['worst']:+.0f}｜最大回落 {st['mdd']:.0f} 點")
 
 
+def forward_trades(trades: list[dict]) -> list[dict]:
+    """前推起點以後的交易，依日期排序；同一天重複的列只算第一筆。"""
+    seen, out = set(), []
+    for r in sorted((r for r in trades if r["date"] >= FWD_START), key=lambda r: r["date"]):
+        if r["date"] not in seen:
+            seen.add(r["date"])
+            out.append(r)
+    return out
+
+
 def judge(trades: list[dict], today: str) -> tuple[str, list[str]]:
-    """規格第六節。回傳（結論、各項說明）。"""
-    tr = sorted((r for r in trades if r["date"] >= FWD_START), key=lambda r: r["date"])
+    """規格第六節。回傳（結論、各項說明）。只算期限（含）以前的交易。"""
+    tr = [r for r in forward_trades(trades) if r["date"] <= DEADLINE]
     if len(tr) < N_JUDGE:
         if today > DEADLINE:
             return "不可判定", [f"到 {DEADLINE} 只有 {len(tr)} 筆，不滿 {N_JUDGE} 筆；是否繼續由使用者決定。"]
@@ -307,7 +356,7 @@ def report(now: dt.datetime | None = None) -> str:
     od = outdir()
     days, trades = read_csv(od / "cp2_days.csv"), read_csv(od / "cp2_ledger.csv")
     fwd = [r for r in days if r["date"] >= FWD_START]
-    tr = sorted((r for r in trades if r["date"] >= FWD_START), key=lambda r: r["date"])
+    tr = forward_trades(trades)
     L = [f"# CP2 影子紀錄（規格 sha256 {SPEC_SHA[:12]}…）", "",
          f"更新：{now.strftime('%Y-%m-%d %H:%M')}（台北）。只記錄，不下單。", "",
          f"規則：前收→13:38 漲跌 {THR:.1f}%≤|R|<{LIMIT_R:.0f}% → 13:39:00 起第一筆進場；停損 {STOP_PCT}%；13:44:00 起第一筆出場。", ""]
