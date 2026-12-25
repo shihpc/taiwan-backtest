@@ -155,6 +155,46 @@ def test_build_and_report_smoke():
     assert "樣本外 08-21～12-24" in md and "結論：" in md
 
 
+def test_limit_guard_no_trade():
+    s = mk(10000, 10900, [10900] * 7)      # R=+9% → 接近漲停不做
+    assert m.trade(s, m.day_row(s)) is None
+    s = mk(10000, 10890, [10890] * 7)      # R=+8.9% 仍做
+    assert m.trade(s, m.day_row(s)) is not None
+
+
+def test_short_stop_and_entry_bar_stop():
+    # 進空 9850，停損 9869.7；13:40 收 9880 → 停損
+    s = mk(10000, 9850, [9850, 9850, 9880, 9800, 9800, 9800, 9800])
+    r = m.trade(s, m.day_row(s))
+    assert r["d"] == -1 and r["why_保守"] == "停損" and abs(r["exit_保守"] - 9850 * 1.002) < 1e-6
+    # 進場那一根（13:39）就觸停損
+    s = mk(10000, 10150, [10150, 10100, 10300, 10300, 10300, 10300, 10300])
+    r = m.trade(s, m.day_row(s))
+    assert r["why_主要"] == "停損" and abs(r["exit_主要"] - 10129.7) < 1e-6
+
+
+def test_ols_robust_t_downweights_outlier_leverage():
+    # 同一條線，只有 x 極端的那幾點雜訊很大 → 穩健 t 應明顯小於同質變異假設下的 t
+    rng = np.random.default_rng(1)
+    x = np.r_[rng.normal(0, 1, 200), [8.0, -8.0, 9.0, -9.0]]
+    e = np.r_[rng.normal(0, 0.01, 200), [0.5, 0.5, -0.6, -0.4]]
+    y = 0.02 * x + e
+    b, r, t, n = m.ols(x, y)
+    resid = y - np.polyval(np.polyfit(x, y, 1), x)
+    t_plain = b / np.sqrt(resid.var(ddof=2) / ((x - x.mean()) ** 2).sum())
+    assert n == 204 and np.isfinite(t) and abs(t) < abs(t_plain)
+    assert np.isnan(m.ols(np.r_[x, np.nan], np.r_[y, 0.0])[0])
+
+
+def test_judge_slope_positive_but_weak_fails_first_item():
+    rng = np.random.default_rng(2)
+    R = rng.normal(0, 2, 60)
+    dd = pd.DataFrame(dict(date="2026-09-01", seg=m.SEGS[1], R=R, last5=0.001 * R + rng.normal(0, 0.2, 60)))
+    tr = pd.DataFrame(dict(date="2026-09-01", seg=m.SEGS[1], entry=40000.0, **{f"pts_{k}": [30.0] * 20 for k in m.EXITS}))
+    ok, lines = m.judge(dd, tr)
+    assert not ok and "未過" in lines[0] and all("未過" not in x for x in lines[1:])
+
+
 def test_host_format_end_to_end():
     """照主機 data/backfill 的欄位造假檔，走完整條 run()：含夜盤列、結算日、缺尾盤的日子。"""
     import tempfile
@@ -185,6 +225,8 @@ def test_host_format_end_to_end():
         finally:
             m.BF, m.OUT = old_bf, old_out
     assert "缺尾盤 K 棒 1 天" in md, md[:400]
+    assert "'前一日缺 13:44': 1" in md, md[:400]                      # 缺尾盤那天的隔天，P 不可靠 → 不評估
+    assert dates[11] not in set(tr.date) and dates[12] in set(tr.date)
     assert "結算日" in md and "結論：" in md
     assert (tr.seg == m.SEGS[1]).all() and set(tr.d) == {1, -1}
     assert not tr.date.isin(["2026-09-16", "2026-09-17"]).any()      # 結算日與結算次日排除

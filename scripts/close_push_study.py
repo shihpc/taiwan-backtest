@@ -24,7 +24,7 @@ import open_hour_study as ohs  # noqa: E402  共用讀檔與排除日（結算�
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "docs" / "CLOSE_PUSH_SPEC.md"
-SPEC_SHA = "18745e2ff7899688f35213d8e0ff3e3259a5915b1115a45ea92555a1e6ea2463"
+SPEC_SHA = "5e6c16746432e35c684f526f24c4790c534009e01afb21e5bfcf1fa5c377b884"
 BF = ROOT / "data" / "backfill"
 OUT = ROOT / "output" / "close_push_study"
 SEEN_END, OOS_END = "2026-08-20", "2026-12-24"
@@ -33,6 +33,7 @@ COSTS = (5, 10)
 SIG_HM, IN_HM, OUT_HM = "13:38", "13:39", "13:44"
 THR = 1.0          # |R| 門檻（%）
 STOP_PCT = 0.2     # 保護停損（進場價的 %）
+LIMIT_R = 9.0      # |R| 到這裡視為接近漲跌停，不做
 EXITS = ("保守", "主要", "樂觀")
 PROFILE_HM = [f"13:{m:02d}" for m in range(30, 45)]
 
@@ -69,7 +70,7 @@ def day_row(s: dict) -> dict | None:
 
 def trade(s: dict, row: dict, stop_pct: float | None = STOP_PCT) -> dict | None:
     """|R|≥THR 才有交易。回傳三種出場模型的出場價與原因。"""
-    if abs(row["R"]) < THR:
+    if abs(row["R"]) < THR or abs(row["R"]) >= LIMIT_R:
         return None
     d = 1 if row["R"] > 0 else -1
     entry, i_in, i_out = row["entry"], row["i_in"], row["i_out"]
@@ -94,13 +95,15 @@ def trade(s: dict, row: dict, stop_pct: float | None = STOP_PCT) -> dict | None:
 
 
 def ols(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float, int]:
-    """y = a + b x 的斜率 b、相關係數、b 的 t 值、樣本數。"""
+    """y = a + b x 的斜率 b、相關係數、b 的 t 值（White 異質變異穩健標準誤）、樣本數。"""
+    x, y = np.asarray(x, float), np.asarray(y, float)
     n = len(x)
-    if n < 5 or np.std(x) == 0:
+    if n < 5 or np.std(x) == 0 or not (np.isfinite(x).all() and np.isfinite(y).all()):
         return float("nan"), float("nan"), float("nan"), n
     b, a = np.polyfit(x, y, 1)
     resid = y - (a + b * x)
-    se = np.sqrt(resid.var(ddof=2) / ((x - x.mean()) ** 2).sum())
+    dx = x - x.mean()
+    se = np.sqrt((dx ** 2 * resid ** 2).sum()) / (dx ** 2).sum()
     r = float(np.corrcoef(x, y)[0, 1])
     return float(b), r, float(b / se) if se > 0 else float("nan"), n
 
@@ -133,7 +136,7 @@ def judge(dd: pd.DataFrame, tr: pd.DataFrame) -> tuple[bool, list[str]]:
     ev4 = (t["pts_主要"] - 10).mean() if len(t) else float("nan")
     win5 = ((t["pts_主要"] - 5) > 0).mean() * 100 if len(t) else float("nan")
     c3, c4, c5 = bool(ev3 > 0), bool(ev4 > 0), bool(win5 >= 55)
-    lines = [f"1. 回歸斜率 >0 且 t≥2：斜率 {b:.4f}、t {tval:.2f}、{n} 天 → {'過' if c1 else '未過'}",
+    lines = [f"1. 回歸斜率 >0 且穩健 t≥2：斜率 {b:.4f}、t {tval:.2f}、{n} 天 → {'過' if c1 else '未過'}",
              f"2. 交易筆數 ≥15：{len(t)} 筆 → {'過' if c2 else '未過'}",
              f"3. 保守出場扣 5 點每筆 >0：{ev3:+.1f} 點 → {'過' if c3 else '未過'}",
              f"4. 主要出場扣 10 點每筆 >0：{ev4:+.1f} 點 → {'過' if c4 else '未過'}",
@@ -169,8 +172,8 @@ def report(dd: pd.DataFrame, tr: pd.DataFrame, nostop: pd.DataFrame, prof: pd.Da
          f"資料：{'本地 all_bars（只到 2026-08-20）' if local else '主機 data/backfill'}；"
          f"有效日 {len(dd)} 天（{dd.date.min()}～{dd.date.max()}）；缺尾盤 K 棒 {missing} 天；"
          f"排除日 {skipped}。", "",
-         f"規則：前收→13:38 漲跌 |R|≥{THR:.1f}% → 13:39 開盤順向進場；保護停損 {STOP_PCT}%；13:44 出場。", ""]
-    L += ["## 一、描述：13:39 開→13:44 收 對 R 的回歸（所有有效日）", "", "| 分段 | 天數 | 斜率 | 相關 | t |", "|---|---:|---:|---:|---:|"]
+         f"規則：前收→13:38 漲跌 {THR:.1f}%≤|R|<{LIMIT_R:.0f}% → 13:39 開盤順向進場；保護停損 {STOP_PCT}%；13:44 出場。", ""]
+    L += ["## 一、描述：13:39 開→13:44 收 對 R 的回歸（所有有效日）", "", "| 分段 | 天數 | 斜率 | 相關 | 穩健 t |", "|---|---:|---:|---:|---:|"]
     for seg in SEGS:
         d = dd[dd.seg == seg]
         if len(d):
@@ -223,9 +226,21 @@ def load(local: bool) -> tuple[pd.DataFrame, list[str]]:
     return b, tdays
 
 
+def last_hm_by_date(b: pd.DataFrame) -> dict:
+    """每個交易日日盤（≤13:44）最後一根 K 棒的時間。"""
+    hm = pd.to_datetime(b["ts"]).dt.strftime("%H:%M")
+    k = (hm >= "08:45") & (hm <= OUT_HM)
+    return hm[k].groupby(b.loc[k, "date"].astype(str)).max().to_dict()
+
+
 def run(local: bool) -> str:
     b, tdays = load(local)
     allday = ohs.load_days(b, tdays)
+    last = last_hm_by_date(b)
+    for s in allday:
+        # P 必須是前一交易日 13:44 那根收盤；前一日提早結束就不評估（不拿較早的 K 棒代替）
+        if not s["skip"] and "P" in s and last.get(s["prev_date"]) != OUT_HM:
+            s["skip"] = "前一日缺 13:44"
     skipped = pd.Series([s["skip"] for s in allday if s["skip"]], dtype=object).value_counts().to_dict()
     days = [s for s in allday if not s["skip"] and "P" in s]
     dd, tr, nostop, prof, missing = build(days)
