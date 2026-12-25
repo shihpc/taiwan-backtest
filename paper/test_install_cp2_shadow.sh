@@ -65,4 +65,16 @@ seed; printf '# END cp2-shadow\n# BEGIN paper-runner2\n9 9 * * * x\n# BEGIN cp2-
 check_untouched "END 在 BEGIN 前（移除）" inst --uninstall
 seed; printf '# BEGIN cp2-shadow（x）\n' >> "$FAKE_CRON"; check_untouched "只有 BEGIN" inst --no-first-run
 seed; FAKE_CRON_FAIL=1 check_untouched "crontab -l 失敗" env FAKE_CRON_FAIL=1 HOME="$T/home" PATH="$T/bin:$PATH" REPO_DIR="$REPO" CP2_LOG="$T/cp2.log" CP2_HOST_TZ=UTC bash "$HERE/install_cp2_shadow.sh" --no-first-run
+# 7. crontab -l 成功但在 stderr 印警告：警告不能被寫進 crontab
+cat > "$T/bin/crontab" <<'EOS'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-l" ]; then echo "warning: something noisy" >&2; cat "$FAKE_CRON"; elif [ "${1:-}" = "-" ]; then cat > "$FAKE_CRON"; else exit 2; fi
+EOS
+seed; cp "$FAKE_CRON" "$T/orig"
+inst --no-first-run >/dev/null 2>&1 || fail "noisy install"
+grep -q 'something noisy' "$FAKE_CRON" && fail "stderr 警告被寫進 crontab"
+inst --uninstall >/dev/null 2>&1 || fail "noisy uninstall"
+cmp -s "$FAKE_CRON" "$T/orig" || fail "noisy：移除後和原本不同"; ok
+# 8. 別的 cp2-shadow-v2 區段在安裝與移除後都還在
+grep -q '^# BEGIN cp2-shadow-v2' "$FAKE_CRON" && grep -q '^# END cp2-shadow-v2' "$FAKE_CRON" || fail "v2 區段被動到"; ok
 echo "$n 項安裝測試通過"

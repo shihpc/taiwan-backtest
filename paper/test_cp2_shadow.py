@@ -354,6 +354,41 @@ def test_crash_between_ledger_and_days_no_loss_no_duplicate():
     with_dir(body)
 
 
+def test_settlement_day_not_stalled_and_fetch_passes_date():
+    def body(td):
+        # 取 P＝01/18；01/19 正常；01/20 結算日近月只到 13:29 → 不能卡住，要直接記為結算日；01/21 結算次日
+        ticks = {
+            "2027-01-18": base("2027-01-18", 10000, [("13:44:58", 10000)]),
+            "2027-01-19": base("2027-01-19", 10100, UP_TAIL) + tk("2027-01-18", [("13:38:59", 5000)], vol=9999),  # 夾了別天的成交
+            "2027-01-20": tk("2027-01-20", [("08:45:00", 10190), ("13:29:59", 10200)]),
+            "2027-01-21": base("2027-01-21", 10300, UP_TAIL, contract="202702"),
+        }
+        days = ["2027-01-18", "2027-01-19", "2027-01-20", "2027-01-21"]
+        old = m.FWD_START
+        m.FWD_START = "2027-01-19"
+        try:
+            m.run(now=at("2027-01-21 23:20"), getter=getter_for(days, ticks), token="x", cal=None)
+        finally:
+            m.FWD_START = old
+        rows = m.read_csv(td / "cp2_days.csv")
+        assert [r["status"] for r in rows] == ["取 P 用", "交易", "排除：結算日", "排除：結算次日"], rows
+        assert float(rows[1]["sig_px"]) == 10150                       # 沒被 01/18 那筆 5000 污染
+    with_dir(body)
+
+
+def test_empty_file_gets_header_and_orphan_ledger_row_not_counted():
+    def body(td):
+        days, ticks = world()
+        (td / "cp2_days.csv").write_text("", encoding="utf-8")          # 建檔時當掉留下的空檔
+        m.run(now=at("2026-12-29 23:20"), getter=getter_for(days, ticks), token="x", cal=None)
+        assert [r["status"] for r in m.read_csv(td / "cp2_days.csv")] == ["取 P 用", "交易", "無訊號", "交易"]
+        # 交易帳多一筆、當日紀錄卻是無訊號 → 不算進累計，並在摘要提醒
+        m.append_csv(td / "cp2_ledger.csv", m.LEDGER_COLS, dict(date="2026-12-28", d=1, pts=999, pts_dl=999, why="時間", R=1, entry=1, exit=1))
+        md = m.report(at("2026-12-29 23:30"))
+        assert "目前 2 筆" in md and "2026-12-28" in md and "沒有算進" in md and "+999" not in md
+    with_dir(body)
+
+
 def fake_trades(n, pts, pts_dl=None, start="2026-12-25"):
     d0 = dt.date.fromisoformat(start)
     return [dict(date=str(d0 + dt.timedelta(days=i)), pts=str(pts[i % len(pts)]),

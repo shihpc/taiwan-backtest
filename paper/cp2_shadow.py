@@ -190,7 +190,7 @@ def read_csv(path: Path) -> list[dict]:
 
 
 def append_csv(path: Path, cols: list[str], row: dict):
-    new = not path.exists()
+    new = not path.exists() or path.stat().st_size == 0   # 空檔（建立時當掉）也要補表頭
     with path.open("a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         if new:
@@ -356,6 +356,10 @@ def report(now: dt.datetime | None = None) -> str:
     od = outdir()
     days, trades = read_csv(od / "cp2_days.csv"), read_csv(od / "cp2_ledger.csv")
     fwd = [r for r in days if r["date"] >= FWD_START]
+    # 只算當日紀錄也標為「交易」的那幾筆；兩邊對不上的列出來，不默默算進去
+    traded = {r["date"] for r in days if r["status"] == "交易"}
+    orphan = sorted({r["date"] for r in trades if r["date"] >= FWD_START} - traded)
+    trades = [r for r in trades if r["date"] in traded]
     tr = forward_trades(trades)
     L = [f"# CP2 影子紀錄（規格 sha256 {SPEC_SHA[:12]}…）", "",
          f"更新：{now.strftime('%Y-%m-%d %H:%M')}（台北）。只記錄，不下單。", "",
@@ -367,6 +371,8 @@ def report(now: dt.datetime | None = None) -> str:
         L += [f"已記 {len(fwd)} 個交易日（{fwd[0]['date']}～{fwd[-1]['date']}）：" + "、".join(f"{k} {v}" for k, v in sorted(cnt.items())), ""]
     else:
         L += ["還沒有 2026-12-25 以後的交易日紀錄。", ""]
+    if orphan:
+        L += [f"**注意：交易帳有、當日紀錄卻不是「交易」的日期 {orphan}，沒有算進下面的數字，請檢查。**", ""]
     pts = [fnum(r["pts"]) for r in tr]
     dl = [fnum(r["pts_dl"]) for r in tr]
     L += ["## 累計", ""]

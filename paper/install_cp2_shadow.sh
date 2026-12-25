@@ -32,11 +32,14 @@ END_RE='^# END cp2-shadow$'
 strip_block() { sed "/$BEGIN_RE/,/$END_RE/d"; }
 read_crontab() {  # 讀目前 crontab 到變數 current；「沒有 crontab」當成空的，其他失敗就停
   local out rc=0
-  out="$(crontab -l 2>&1)" || rc=$?
+  local err; err="$(mktemp)"
+  out="$(crontab -l 2>"$err")" || rc=$?      # 只收標準輸出；警告訊息不能混進 crontab 內容
   if [ "$rc" != 0 ]; then
-    if printf '%s' "$out" | grep -qi 'no crontab'; then current=""; return 0; fi
+    if grep -qi 'no crontab' "$err"; then rm -f "$err"; current=""; return 0; fi
+    rm -f "$err"
     echo "讀不到目前的 crontab（crontab -l 失敗），未改動任何東西" >&2; exit 6
   fi
+  rm -f "$err"
   current="$out"
 }
 check_markers() {  # 標記不成對、重複、或 END 在 BEGIN 前面就停，不改 crontab
