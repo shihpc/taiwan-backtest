@@ -31,3 +31,14 @@ CRON_TZ=Asia/Taipei
 ## 測試
 `python3 paper/test_paper.py`（需 pandas、pyarrow）：訊號邊界、重啟接續、停損與防護、對帳、
 確認程式裡沒有下單碼，以及 2023-08 到 2026-08 共 734 天 1 分 K 回放與獨立算法逐日比對。
+
+## CP2 影子紀錄（2026-12-25 新增，和上面的 v3-SL 紙上執行器各自獨立）
+規格：cp2-shadow-spec.md（凍結，`cp2_shadow.py` 跑前核對 sha256）。收盤前順勢、13:44 整出場版；**只記錄、不下單、不連券商**。
+收盤後用 FinMind 逐筆成交回算，所以不需要盤中輪詢，漏跑的日子下次會自動補。
+
+- 安裝：`cd ~/taiwan-backtest && git pull && bash paper/install_cp2_shadow.sh`（檢查時區與 `~/.config/paper.env` → 離線測試 → 先實跑一次 → 加一行 cron：台北 23:20、一到五）。只動 crontab 裡自己的 `cp2-shadow` 區段。
+- 移除：`bash paper/install_cp2_shadow.sh --uninstall`。
+- 看結果：`cat ~/taiwan-backtest/paper/cp2_summary.md`；手動補跑：`~/.local/bin/cp2_shadow_cron.sh`。
+- 輸出 `cp2_days.csv`（每個交易日一列）、`cp2_ledger.csv`（每筆交易一列）、`cp2_summary.md`，都在 .gitignore，不推公開 repo。
+- 判定：2026-12-25 起最早的 30 筆，四項門檻寫在規格第六節；未滿 30 筆只顯示累計。
+- 測試：`python3 paper/test_cp2_shadow.py`（合成逐筆、假 FinMind，不連網）。
