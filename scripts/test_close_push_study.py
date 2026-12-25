@@ -160,6 +160,8 @@ def test_limit_guard_no_trade():
     assert m.trade(s, m.day_row(s)) is None
     s = mk(10000, 10890, [10890] * 7)      # R=+8.9% 仍做
     assert m.trade(s, m.day_row(s)) is not None
+    s = mk(10000, 9090, [9090] * 7)        # R=−9.1% → 接近跌停不做
+    assert m.trade(s, m.day_row(s)) is None
 
 
 def test_short_stop_and_entry_bar_stop():
@@ -183,13 +185,21 @@ def test_ols_robust_t_downweights_outlier_leverage():
     resid = y - np.polyval(np.polyfit(x, y, 1), x)
     t_plain = b / np.sqrt(resid.var(ddof=2) / ((x - x.mean()) ** 2).sum())
     assert n == 204 and np.isfinite(t) and abs(t) < abs(t_plain)
+    X = np.c_[np.ones_like(x), x]                       # 用矩陣三明治公式獨立算 HC0
+    xtx = np.linalg.inv(X.T @ X)
+    V = xtx @ (X.T * resid ** 2) @ X @ xtx
+    assert abs(t - b / np.sqrt(V[1, 1])) < 1e-9
     assert np.isnan(m.ols(np.r_[x, np.nan], np.r_[y, 0.0])[0])
 
 
 def test_judge_slope_positive_but_weak_fails_first_item():
     rng = np.random.default_rng(2)
     R = rng.normal(0, 2, 60)
-    dd = pd.DataFrame(dict(date="2026-09-01", seg=m.SEGS[1], R=R, last5=0.001 * R + rng.normal(0, 0.2, 60)))
+    noise = rng.normal(0, 0.2, 60)
+    noise -= np.polyfit(R, noise, 1)[0] * R             # 讓樣本斜率剛好是 +0.001（正、但很弱）
+    dd = pd.DataFrame(dict(date="2026-09-01", seg=m.SEGS[1], R=R, last5=0.001 * R + noise))
+    b_, _, t_, _ = m.ols(dd.R.values, dd.last5.values)
+    assert b_ > 0 and t_ < 2
     tr = pd.DataFrame(dict(date="2026-09-01", seg=m.SEGS[1], entry=40000.0, **{f"pts_{k}": [30.0] * 20 for k in m.EXITS}))
     ok, lines = m.judge(dd, tr)
     assert not ok and "未過" in lines[0] and all("未過" not in x for x in lines[1:])
@@ -212,6 +222,8 @@ def test_host_format_end_to_end():
             c = closes[k]
             o = closes[k - 1] if k else c
             rows.append(dict(ts=ts, trade_date=dt, session="day", contract="202612", open=o, high=max(o, c), low=min(o, c), close=c, volume=10.0))
+        if n == N:                                   # 主機資料有 13:45:00 那根，不可被當成最後一根
+            rows.append(dict(ts=pd.Timestamp(f"{dt} 13:45"), trade_date=dt, session="day", contract="202612", open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0))
         rows.append(dict(ts=pd.Timestamp(f"{dt} 15:00"), trade_date=dt, session="night", contract="202612", open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0))
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)

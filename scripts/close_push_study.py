@@ -24,7 +24,7 @@ import open_hour_study as ohs  # noqa: E402  共用讀檔與排除日（結算�
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "docs" / "CLOSE_PUSH_SPEC.md"
-SPEC_SHA = "5e6c16746432e35c684f526f24c4790c534009e01afb21e5bfcf1fa5c377b884"
+SPEC_SHA = "ccfbe5e631515043f352ae00454e95bdc5948cbf21d07e694c0de34832da0558"
 BF = ROOT / "data" / "backfill"
 OUT = ROOT / "output" / "close_push_study"
 SEEN_END, OOS_END = "2026-08-20", "2026-12-24"
