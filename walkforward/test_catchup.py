@@ -58,6 +58,7 @@ while d <= dt.date(2026, 12, 24):
     d += dt.timedelta(days=1)
 NO_TICK = set()      # 沒有 tick 的日子
 API_BOOM = set()     # 抓 tick 會炸的日子
+NIGHT = set()        # 事後才落地的次月夜盤 tick 很多的日子
 CALLS = []
 
 
@@ -74,8 +75,12 @@ def fake_api(params):
     base = 40000 + int(day[-2:])
     ticks = [("08:45:00", base), ("10:00:00", base + 5), ("13:44:59", base + 100),
              ("13:45:00", base + 999)]
-    return [{"date": f"{day} {t}", "contract_date": "202612", "price": p, "volume": 1}
-            for t, p in ticks]
+    out = [{"date": f"{day} {t}", "contract_date": "202612", "price": p, "volume": 1}
+           for t, p in ticks]
+    if day in NIGHT:   # 結算日: 次月夜盤量大於近月日盤量
+        out += [{"date": f"{day} {t}", "contract_date": "202701", "price": 50000, "volume": v}
+                for t, v in (("08:45:00", 1), ("13:44:00", 1), ("20:00:00", 99))]
+    return out
 
 
 def seed(path, rows):
@@ -172,6 +177,20 @@ led, _, rc, out = run(T(2026, 12, 16, 21, 7), seed_rows=s2)
 check("空手日無 tick→不補並告警", all("2026-12-11" not in [r["date"] for r in v] for v in led.values())
       and rc == 1, out)
 NO_TICK.clear()
+
+# ---- 結算日補記: 用當天日盤的近月, 不被事後落地的夜盤量帶到次月 ----
+NIGHT.add("2026-12-09")
+led, _, _, out = run(T(2026, 12, 16, 21, 7))
+check("結算日補記選到當天的近月", all(v[1]["entry_px"] == "40009.0" for v in led.values()),
+      [v[1] for v in led.values()])
+NIGHT.clear()
+
+# ---- 補記時間上限 ----
+seen = []
+saved_b, catchup.BUDGET_SEC = catchup.BUDGET_SEC, -1
+_, out = quiet(catchup.run, [dt.date(2026, 12, 9)], seen.append)
+catchup.BUDGET_SEC = saved_b
+check("超過時間上限→停止並警示", not seen and "留待下一班" in out, out)
 
 # ---- 行事曆讀不到／年度未涵蓋 ----
 led, log, rc, out = run(T(2026, 12, 16, 21, 7), fetch=cal_404)

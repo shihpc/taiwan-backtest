@@ -40,6 +40,11 @@ permissions:
   contents: write
   issues: write    # 失敗告警開 issue 用
 
+# 兩班可能前後腳被釋出; 排隊執行, 避免同時補記互相衝突
+concurrency:
+  group: walkforward
+  cancel-in-progress: false
+
 jobs:
   ledger:
     runs-on: ubuntu-latest
@@ -48,6 +53,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.ref_name }}   # 排隊後執行時取分支最新, 不用觸發當下的舊 commit
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"

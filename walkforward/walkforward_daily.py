@@ -85,7 +85,12 @@ def simulate_day(target, past=False):
         df = pd.DataFrame(tick)
         df["contract_date"] = df["contract_date"].astype(str)
         df = df[~df["contract_date"].str.contains("/")]
-        near = df.groupby("contract_date")["volume"].sum().idxmax()
+        # 補記時只用 15:00 前的 tick 選近月: 當晚夜盤 tick 事後才落地, 結算日會把近月換成次月,
+        # 與當天正常班選到的不同(2026-09-16、11-18 重算實測)。正常班選法不動。
+        sel = df[df["date"].astype(str).str.slice(11, 19) < "15:00:00"] if past else df
+        if sel.empty:
+            print(f"{tstr} 日盤 tick 空, 本班不記帳"); return
+        near = sel.groupby("contract_date")["volume"].sum().idxmax()
         df = df[df["contract_date"] == near].copy()
         df["t"] = df["date"].astype(str).str.slice(11, 19)
         # 收盤口徑統一 13:44(2026-09-05 使用者裁定): 不含 13:45 定盤 tick,
@@ -172,11 +177,7 @@ def main(now=None, holiday_fetch=None):
     # 目標日先記, 再補過去漏掉的交易日; 單日補記失敗不影響其他日, 補不回來由 check_gaps.py 告警
     days = catchup.catchup_days([r["date"] for r in read_rows()], target,
                                 twse_holidays.load(holiday_fetch))
-    for d in days:
-        try:
-            record(d, now, past=True)
-        except (Exception, SystemExit) as e:  # noqa: BLE001 — 訊息可能含網址, 只印類型
-            print(f"::warning::{d} 補記失敗({type(e).__name__})")
+    catchup.run(days, lambda d: record(d, now, past=True))
 
 if __name__ == "__main__":
     main()

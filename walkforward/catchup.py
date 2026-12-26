@@ -9,7 +9,8 @@
 口徑:
 - 只補「缺的日子」; 已落帳列的日期、訊號、進出場、pnl_sim 一律不動,
   只有補記日之後各列的 cum_pnl（衍生欄）依補進來的損益平移。
-- 補記日的計算與正常班完全同一個函式（規則凍結, 不因事後補記而不同）。
+- 補記日的計算與正常班同一個函式（規則凍結）; 唯一差別是選近月時只看 15:00 前的 tick,
+  好還原當天正常班看到的合約（夜盤 tick 事後才落地, 結算日會改變成交量最大的合約）。
 - **行事曆讀不到或年度未涵蓋時不補**（fail-closed）: 過去的休市日與漏記日只能靠行事曆分辨。
   目標日的判定仍照舊 fail-open, 兩者刻意不同。
 - 每筆補記寫進 backfill_log.csv（ledger, date, filled_at）, 前端據此標「補」。
@@ -18,12 +19,14 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import time
 from pathlib import Path
 
 HERE = Path(__file__).parent
 LOG = HERE / "backfill_log.csv"
 LOG_COLS = ["ledger", "date", "filled_at"]
 MAX_PER_RUN = 10    # 單班最多補幾天（每天要抓一次整日 tick, job 逾時 15 分）
+BUDGET_SEC = 150    # 補記時間上限: API 卡住時不可拖到 job 逾時、讓目標日那列來不及 commit
 
 
 def missing_days(have, target: dt.date, cal) -> list[dt.date]:
@@ -56,6 +59,19 @@ def catchup_days(have, target: dt.date, cal) -> list[dt.date]:
     if len(days) > MAX_PER_RUN:
         print(f"::warning::漏記 {len(days)} 天, 本班先補最早 {MAX_PER_RUN} 天")
     return days[:MAX_PER_RUN]
+
+
+def run(days, record) -> None:
+    """逐日補記。單日失敗不影響其他日; 超過時間上限就停, 剩下的由下一班補。"""
+    t0 = time.monotonic()
+    for d in days:
+        if time.monotonic() - t0 > BUDGET_SEC:
+            print(f"::warning::補記超過 {BUDGET_SEC} 秒, {d} 起留待下一班")
+            return
+        try:
+            record(d)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 — 訊息可能含網址, 只印類型
+            print(f"::warning::{d} 補記失敗({type(e).__name__})")
 
 
 def insert_row(path: Path, cols: list[str], row: list) -> float:

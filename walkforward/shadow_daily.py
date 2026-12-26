@@ -132,7 +132,12 @@ def simulate_day(target, todo, past=False):
         df = pd.DataFrame(tick)
         df["contract_date"] = df["contract_date"].astype(str)
         df = df[~df["contract_date"].str.contains("/")]
-        near = df.groupby("contract_date")["volume"].sum().idxmax()
+        # 補記時只用 15:00 前的 tick 選近月: 當晚夜盤 tick 事後才落地, 結算日會把近月換成次月,
+        # 與當天正常班選到的不同(2026-09-16、11-18 重算實測)。正常班選法不動。
+        sel = df[df["date"].astype(str).str.slice(11, 19) < "15:00:00"] if past else df
+        if sel.empty:
+            print(f"{tstr} 日盤 tick 空, 本班不記帳"); return {}
+        near = sel.groupby("contract_date")["volume"].sum().idxmax()
         df = df[df["contract_date"] == near].copy()
         df["t"] = df["date"].astype(str).str.slice(11, 19)
         day = df[(df["t"] >= "08:45:00") & (df["t"] <= "13:44:59")]
@@ -193,11 +198,8 @@ def main(now=None, holiday_fetch=None):
     # 目標日先記, 再補過去漏掉的交易日(兩本各自判缺; 單日失敗不影響其他日)
     cal = twse_holidays.load(holiday_fetch)
     gaps = {k: catchup.catchup_days(read_dates(k), target, cal) for k in LEDGERS}
-    for d in sorted({d for days in gaps.values() for d in days}):
-        try:
-            record(d, [k for k in LEDGERS if d in gaps[k]], now, past=True)
-        except (Exception, SystemExit) as e:  # noqa: BLE001 — 訊息可能含網址, 只印類型
-            print(f"::warning::{d} 影子補記失敗({type(e).__name__})")
+    catchup.run(sorted({d for days in gaps.values() for d in days}),
+                lambda d: record(d, [k for k in LEDGERS if d in gaps[k]], now, past=True))
 
 
 if __name__ == "__main__":

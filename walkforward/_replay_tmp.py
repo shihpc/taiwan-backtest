@@ -22,11 +22,11 @@ n = bad = 0
 for d in sorted(off):
     cache.clear()
     try:
-        r = wd.simulate_day(dt.date.fromisoformat(d))
+        r = wd.simulate_day(dt.date.fromisoformat(d), past=True)
         n += 1; bad += not (r and cmp("ledger", d, r, off[d]))
         ks = [k for k in sh if d in sh[k]]
         if ks:
-            for k, row in sd.simulate_day(dt.date.fromisoformat(d), ks).items():
+            for k, row in sd.simulate_day(dt.date.fromisoformat(d), ks, past=True).items():
                 n += 1; bad += not cmp("shadow" + k, d, row, sh[k][d])
     except (Exception, SystemExit) as e:
         bad += 1; print("ERR", d, type(e).__name__, flush=True)

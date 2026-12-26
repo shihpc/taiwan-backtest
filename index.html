@@ -474,18 +474,20 @@ var offP=loadCsv('walkforward/ledger.csv');
 Promise.allSettled([holP,offP]).then(function(rs){
   if(rs[0].status==="fulfilled"&&rs[0].value===true&&TOP_LAST!==undefined) renderTopline(TOP_LAST);
 });
-var fillP=loadCsv('walkforward/backfill_log.csv').then(function(rs){
-  var m={}; rs.forEach(function(r){if(r.ledger==="ledger.csv")m[r.date]=1;}); return m;
-}).catch(function(){return {};});
 offP
-  .then(function(rows){ return fillP.then(function(filled){
-    renderLedger(rows,filled);
+  .then(function(rows){
+    renderLedger(rows);
     renderTopline(rows.length?rows[rows.length-1].date:"");   // 空檔/欄位壞掉 -> 查詢失敗（未知）
-  }); })
+  })
   .catch(function(){
     document.getElementById("ledger").innerHTML='<div class="loading">記錄載入失敗</div>';
     renderTopline("");   // 讀不到 CSV 不得靜默當成正常
   });
+// 事後補記標記：非阻塞；讀到才重繪一次帳冊標「補」，讀不到就維持不標
+loadCsv('walkforward/backfill_log.csv').then(function(rs){
+  var m={},n=0; rs.forEach(function(r){if(r.ledger==="ledger.csv"){m[r.date]=1;n++;}});
+  if(n) return offP.then(function(rows){renderLedger(rows,m);});
+}).catch(function(){});
 // 影子鏈與正式鏈分離：任一影子失敗只降級影子子區塊（正式帳冊照常渲染）
 Promise.allSettled([offP,
                     loadCsv('walkforward/ledger_shadow_1rbe.csv'),
