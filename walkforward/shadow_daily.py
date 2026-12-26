@@ -5,6 +5,7 @@
   影子 B: v3-SL + 1R 保本 + 時間停損 -> ledger_shadow_1rbe_ts.csv
   訊號/進場/成本/口徑與 walkforward_daily.py 逐字同語意; 正式帳冊完全不碰。
   掛在 walkforward.yml 正式記帳 commit 之後; 冪等(同日已記帳跳過)。
+  2026-12-26 起: 目標日之外, 每班也補記漏掉的過去交易日(catchup.py, 與正式帳冊同一套)。
   非交易日判定與正式帳冊共用 twse_holidays.skip_reason(週末 ∪ 國定假日, fail-open)。"""
 import csv
 import os
@@ -17,6 +18,8 @@ import pandas as pd
 import requests
 
 sys.path.insert(0, str(Path(__file__).parent))
+import catchup  # noqa: E402
+import twse_holidays  # noqa: E402
 from twse_holidays import skip_reason  # noqa: E402
 
 API = "https://api.finmindtrade.com/api/v4/data"
@@ -94,28 +97,10 @@ def api_get(params):
     return j.get("data", [])
 
 
-def main(now=None, holiday_fetch=None):
-    # now／holiday_fetch 只供離線測試注入; 生產呼叫仍是 main()
-    if not TOKEN:
-        sys.exit("需要 FINMIND_TOKEN")
-    now = now or dt.datetime.now(ZoneInfo("Asia/Taipei"))
-    target = (now - dt.timedelta(hours=12)).date()
-    # 非交易日(週末 ∪ 家族行事曆國定假日)一律跳過、不記帳; 行事曆讀不到則只排週末(fail-open)
-    skip = skip_reason(target, holiday_fetch)
-    if skip:
-        print(skip); return
+def simulate_day(target, todo, past=False):
+    """算一個交易日各影子帳的列。回傳 {k: [date..how, 未捨入 pnl]}; 資料未落地回 {}。
+    past=True(補記)時空手日也要看得到日盤 tick 才記(同 walkforward_daily.simulate_day)。"""
     tstr = str(target)
-
-    ledger_rows = {}
-    todo = []
-    for k, path in LEDGERS.items():
-        rows = list(csv.DictReader(open(path))) if path.exists() else []
-        ledger_rows[k] = rows
-        if not any(r["date"] == tstr for r in rows):
-            todo.append(k)
-    if not todo:
-        print(f"{tstr} 影子皆已記帳, 跳過"); return
-
     sox = api_get(dict(dataset="USStockPrice", data_id="^SOX",
                        start_date=str(target - dt.timedelta(days=12)),
                        end_date=tstr))
@@ -139,14 +124,11 @@ def main(now=None, holiday_fetch=None):
         bucket, action = "大漲>2%", "空1000"
 
     results = {}   # k -> (entry_t, entry_px, exit_px, pnl, how)
-    if action == "空手":
-        for k in todo:
-            results[k] = ("", "", "", 0.0, "")
-    else:
+    if action != "空手" or past:
         tick = api_get(dict(dataset="TaiwanFuturesTick", data_id="MTX",
                             start_date=tstr))
         if not tick:
-            print(f"{tstr} 無 tick 資料(未落地或非交易日), 本班不記帳"); return
+            print(f"{tstr} 無 tick 資料(未落地或非交易日), 本班不記帳"); return {}
         df = pd.DataFrame(tick)
         df["contract_date"] = df["contract_date"].astype(str)
         df = df[~df["contract_date"].str.contains("/")]
@@ -155,7 +137,11 @@ def main(now=None, holiday_fetch=None):
         df["t"] = df["date"].astype(str).str.slice(11, 19)
         day = df[(df["t"] >= "08:45:00") & (df["t"] <= "13:44:59")]
         if day.empty:
-            print(f"{tstr} 日盤 tick 空, 本班不記帳"); return
+            print(f"{tstr} 日盤 tick 空, 本班不記帳"); return {}
+    if action == "空手":
+        for k in todo:
+            results[k] = ("", "", "", 0.0, "")
+    else:
         day = day.sort_values("t")
         times = day["t"].tolist()
         prices = day["price"].astype(float).tolist()
@@ -168,22 +154,50 @@ def main(now=None, holiday_fetch=None):
         for k in todo:
             pnl, how, exit_px = simulate_shadow(times, prices, idx, sgn, k)
             results[k] = (entry_t, prices[idx], exit_px, pnl, how)
+    return {k: [tstr, sox_date, round(sox_ret, 5), bucket, action, entry_t, entry_px,
+                round(exit_px, 1) if exit_px != "" else "", how, pnl]
+            for k, (entry_t, entry_px, exit_px, pnl, how) in results.items()}
 
-    for k in todo:
-        entry_t, entry_px, exit_px, pnl, how = results[k]
-        rows = ledger_rows[k]
-        cum = (float(rows[-1]["cum_pnl"]) if rows else 0.0) + pnl
-        new = not LEDGERS[k].exists()
-        with open(LEDGERS[k], "a", newline="") as f:
-            w = csv.writer(f)
-            if new:
-                w.writerow(COLS)
-            w.writerow([tstr, sox_date, round(sox_ret, 5), bucket, action,
-                        entry_t, entry_px,
-                        round(exit_px, 1) if exit_px != "" else "",
-                        how, round(pnl, 1), round(cum, 1)])
-        print(f"{tstr} 影子{k} 記帳: {bucket} -> {action}, "
-              f"pnl={pnl:+.1f}, how={how or '-'}, 累積={cum:+.1f}")
+
+def record(target, todo, now, past=False):
+    for k, row in simulate_day(target, todo, past).items():
+        cum = catchup.insert_row(LEDGERS[k], COLS, row)
+        if past:
+            catchup.log_backfill(LEDGERS[k].name, row[0], now)
+        print(f"{row[0]} 影子{k} {'補記' if past else '記帳'}: {row[3]} -> {row[4]}, "
+              f"pnl={row[-1]:+.1f}, how={row[-2] or '-'}, 累積={cum:+.1f}")
+
+
+def read_dates(k):
+    if not LEDGERS[k].exists():
+        return []
+    with open(LEDGERS[k], newline="") as f:
+        return [r["date"] for r in csv.DictReader(f)]
+
+
+def main(now=None, holiday_fetch=None):
+    # now／holiday_fetch 只供離線測試注入; 生產呼叫仍是 main()
+    if not TOKEN:
+        sys.exit("需要 FINMIND_TOKEN")
+    now = now or dt.datetime.now(ZoneInfo("Asia/Taipei"))
+    target = (now - dt.timedelta(hours=12)).date()
+    # 非交易日(週末 ∪ 家族行事曆國定假日)一律跳過、不記帳; 行事曆讀不到則只排週末(fail-open)
+    skip = skip_reason(target, holiday_fetch)
+    todo = [k for k in LEDGERS if str(target) not in read_dates(k)]
+    if skip:
+        print(skip)
+    elif not todo:
+        print(f"{target} 影子皆已記帳, 跳過")
+    else:
+        record(target, todo, now)
+    # 目標日先記, 再補過去漏掉的交易日(兩本各自判缺; 單日失敗不影響其他日)
+    cal = twse_holidays.load(holiday_fetch)
+    gaps = {k: catchup.catchup_days(read_dates(k), target, cal) for k in LEDGERS}
+    for d in sorted({d for days in gaps.values() for d in days}):
+        try:
+            record(d, [k for k in LEDGERS if d in gaps[k]], now, past=True)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 — 訊息可能含網址, 只印類型
+            print(f"::warning::{d} 影子補記失敗({type(e).__name__})")
 
 
 if __name__ == "__main__":

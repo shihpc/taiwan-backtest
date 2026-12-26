@@ -194,7 +194,7 @@ function fmtPct(v){var n=+v;return (v===""||v==null||!isFinite(n))?"—":(n>0?"+
 //   （3 筆），且那 3 筆全落在 08-27／08-28 單一次平台事故——該事故 >+8h 共 6 筆、區間
 //   9h51m~10h07m，其中超過 10h 的就是這 3 筆（10h00m~10h07m），只超線幾分鐘、**正好騎在
 //   +10h 線上**；換得的是距硬期限 4h53m 的人工補救餘裕——walkforward_daily.py 的
-//   target=(now−12h) 在主班+14h53m（台北隔日 12:00）後會把參考日滾成隔天、該日永久漏記。
+//   target=(now−12h) 在主班+14h53m（台北隔日 12:00）後會把參考日滾成隔天（2026-12-26 起由後續班次自動補記，見 walkforward/catchup.py）。
 //   對照：+4h（原門檻）代理誤報 16.6%、+8h 4.0%、+12h 0% 但餘裕只剩 2h53m。
 //   取樣限制（引用上述數字時必須一併寫上）：①GitHub 只保留 90 天 run 紀錄，尾端只看得到
 //   08-27／08-28 這一次事故，任何「最大＝X」都是這次事故的函數、不是平台上界；②本站自身
@@ -330,7 +330,9 @@ function cumChart(rows){
 }
 
 // ---- 渲染 ----
-function renderLedger(rows){
+function renderLedger(rows,filled){
+  // filled：事後補記的日期表（walkforward/backfill_log.csv）；讀不到＝空表，只是不標「補」
+  filled=filled||{};
   var el=document.getElementById("ledger");
   if(!rows.length){el.innerHTML='<div class="loading">尚無記錄</div>';return;}
   var trades=rows.filter(isTrade);
@@ -341,6 +343,7 @@ function renderLedger(rows){
   var used=Math.round(d.mdd/MDD_BT*100);
   var clean=rows.filter(function(r){return r.date>=CLEAN_FROM&&isTrade(r);});
   var cleanTot=clean.reduce(function(s,r){return s+ +r.pnl_sim;},0);
+  var nFill=rows.filter(function(r){return filled[r.date];}).length;
   var h='<div class="card" style="font-size:13px"><div class="mkrow">'+
     '<span>出勤 <b>'+trades.length+'</b> 筆<span class="mut">（另空手 '+flat+' 日）</span></span>'+
     '<span>勝率 <b>'+(trades.length?Math.round(wins/trades.length*100)+"%":"—")+'</b><span class="mut">（'+wins+' 勝 '+(trades.length-wins)+' 負）</span></span>'+
@@ -348,14 +351,15 @@ function renderLedger(rows){
     '<span>最大回落 <b>'+(ddBad?'<span class="db">'+fmtN(d.mdd)+' 已超過回測MDD</span>':fmtN(d.mdd))+'</b> 點<span class="mut">（回測 MDD '+fmtN(MDD_BT)+'，已用 '+used+'%）</span></span>'+
     '<span>距峰值 <b>'+fmtN(d.cur)+'</b> 點</span>'+
     '</div><div class="note" style="margin:4px 0 0">乾淨前推樣本（'+CLEAN_FROM+' 起）'+clean.length+' 筆、合計 '+fmtPnl(cleanTot)+' 點；'+
-    '勝率與出勤不含空手日。最大回落＝累積從峰值（含起始 0）往下的最大跌幅，與每日記帳班的停機警戒同口徑。</div></div>';
+    '勝率與出勤不含空手日。最大回落＝累積從峰值（含起始 0）往下的最大跌幅，與每日記帳班的停機警戒同口徑。'+
+    (nFill?'標「補」的 '+nFill+' 日為排程漏記、事後以同一規則補記。':'')+'</div></div>';
   h+=cumChart(rows);
   var cols=[["date","台股日",""],["sox_date","SOX日","opt"],["sox_ret","SOX漲跌","opt"],["bucket","級距","opt"],["action","動作",""],
     ["entry_time","進場時間","opt"],["entry_px","進場價","opt"],["exit_px","出場價","opt"],["how","出場",""],["pnl_sim","損益(點)",""],["cum_pnl","累積(點)",""]];
   var SHOW_N=10, rev=rows.slice().reverse();
   function rowHtml(r,hide){
     return '<tr'+(hide?' class="more" hidden':'')+'>'+
-      '<td class="l">'+esc(r.date)+'</td><td class="opt">'+esc(r.sox_date)+'</td><td class="opt">'+fmtPct(r.sox_ret)+'</td>'+
+      '<td class="l">'+esc(r.date)+(filled[r.date]?' <span class="mut" title="事後補記">補</span>':'')+'</td><td class="opt">'+esc(r.sox_date)+'</td><td class="opt">'+fmtPct(r.sox_ret)+'</td>'+
       '<td class="opt">'+esc(r.bucket)+'</td><td>'+esc(r.action)+'</td><td class="opt">'+esc(r.entry_time)+'</td>'+
       '<td class="opt">'+fmtN(r.entry_px)+'</td><td class="opt">'+fmtN(r.exit_px)+'</td><td>'+(r.action==="空手"?"—":esc(howZh(r.how)))+'</td>'+
       '<td>'+fmtPnl(r.pnl_sim)+'</td><td>'+fmtN(r.cum_pnl)+'</td></tr>';
@@ -470,11 +474,14 @@ var offP=loadCsv('walkforward/ledger.csv');
 Promise.allSettled([holP,offP]).then(function(rs){
   if(rs[0].status==="fulfilled"&&rs[0].value===true&&TOP_LAST!==undefined) renderTopline(TOP_LAST);
 });
+var fillP=loadCsv('walkforward/backfill_log.csv').then(function(rs){
+  var m={}; rs.forEach(function(r){if(r.ledger==="ledger.csv")m[r.date]=1;}); return m;
+}).catch(function(){return {};});
 offP
-  .then(function(rows){
-    renderLedger(rows);
+  .then(function(rows){ return fillP.then(function(filled){
+    renderLedger(rows,filled);
     renderTopline(rows.length?rows[rows.length-1].date:"");   // 空檔/欄位壞掉 -> 查詢失敗（未知）
-  })
+  }); })
   .catch(function(){
     document.getElementById("ledger").innerHTML='<div class="loading">記錄載入失敗</div>';
     renderTopline("");   // 讀不到 CSV 不得靜默當成正常

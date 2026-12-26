@@ -81,7 +81,8 @@
   v3-SL，2026-09-04 定版、註解自述「不得回頭改」；舊無停損版封存於 `ledger_v3_nostop.csv`）＋
   `shadow_daily.py`（影子對照帳冊 `ledger_shadow_1rbe.csv`／`ledger_shadow_1rbe_ts.csv`，規格
   `SHADOW-SPEC.md`，首日 2026-09-07，**只觀察不影響正式策略**）＋離線測試 `test_shadow.py`
-  ＋共用模組 `twse_holidays.py`（國定假日判定，兩支腳本共用）與其離線測試 `test_holidays.py`。
+  ＋共用模組 `twse_holidays.py`（國定假日判定，兩支腳本共用）與其離線測試 `test_holidays.py`
+  ＋`catchup.py`（漏記補記）／`check_gaps.py`（漏記檢查）與其離線測試 `test_catchup.py`。
 - `paper/`（2026-12-17 新增，第 2 階段紙上自動化，**尚未排程**）：`paper_runner.py` 以即時快照模擬 v3-SL（plan／run／reconcile／probe／replay），規格 `paper-spec.md` 先於程式 commit、不回改；**沒有任何下單碼、不連券商**，與 `walkforward/ledger.csv` 逐日對帳，連續 20 個交易日一致才進模擬單階段。上機步驟見 `paper/RUN.md`；離線測試 `python3 paper/test_paper.py`。
 - `paper/cp2_shadow.py`（2026-12-25 新增）：CP2 影子紀錄（收盤前順勢、13:44 整出場），收盤後用 FinMind 逐筆回算、只記錄不下單；規格 `paper/cp2-shadow-spec.md`（核對 sha256、已寫入的列不回改）；主機 cron 由 `paper/install_cp2_shadow.sh` 安裝（台北 23:20，只動自己的 `cp2-shadow` 區段）；輸出 `paper/cp2_*.csv`／`cp2_summary.md` 不進 git；離線測試 `python3 paper/test_cp2_shadow.py`。
 - `scripts/`：`analysis2.py`~`analysis19_bracket.py` 的研究腳本序列（全程留檔，刻意保留挖掘軌跡）
@@ -128,6 +129,13 @@
   非交易日跳過（`twse_holidays.skip_reason`：週末 ∪ 家族行事曆國定假日，見下方「已知限制」）；
   **冪等**（同日已在 `ledger.csv` 即 return）；
   tick／SOX 未落地 → 正常結束（exit 0），由下一班或隔日補。
+- **漏記補記（2026-12-26 起）**：每班記完目標日後，兩支腳本經 `walkforward/catchup.py` 找出帳冊首日之後
+  漏掉的過去交易日（週末 ∪ 行事曆以外）並以同一函式補算、依日期序插入；已落帳列只有其後的 `cum_pnl`
+  平移，其餘欄位不動；補記的日子寫進 `walkforward/backfill_log.csv`，前端標「補」。空手日補記也要看得到日盤
+  tick。行事曆讀不到／年度未涵蓋時**不補**（fail-closed，與目標日判定的 fail-open 刻意不同）。單班最多補 10 天。
+- **漏記告警**：兩次 commit 之後跑 `walkforward/check_gaps.py`，三本帳冊在目標日之前仍缺交易日、或行事曆讀不到
+  而無法檢查 → exit 1 → `notify-failure` 開 issue。看門狗只看末列日期，看不到中間的洞，兩者互補。
+  颱風臨時停市在行事曆補進之前會告警，屬預期。
 - **無 Worker 主觸發**：家族其他管線多由 taiwan-flow-live-v2 的 Worker 哨兵 dispatch，本 repo
   兩班都是 GH cron 自跑（`docs/schedule-map.md` 的 taiwan-backtest 節即此二條）。
 - **失敗告警**：job 末步 `uses: ./.github/actions/notify-failure`＋`if: failure() || cancelled()`，
@@ -159,7 +167,7 @@
   >+8h 共 6 筆、區間 9h51m~10h07m，其中超過 10h 的就是這 3 筆＝10h00m~10h07m，只超線幾分鐘、
   正好騎在線上），換取距硬期限 **4h53m** 的人工補救餘裕；對照 +4h 代理誤報
   16.6%、+8h 4.0%、+12h 0% 但餘裕只剩 2h53m。上限則受 `walkforward_daily.py` 的硬期限
-  `target=(now−12h)` 約束（主班 +14h53m ＝台北隔日 12:00 後參考日滾成隔天、該日永久漏記）。
+  `target=(now−12h)` 約束（主班 +14h53m ＝台北隔日 12:00 後參考日滾成隔天；2026-12-26 起該日由後續班次自動補記，見下方「漏記補記」）。
   **取樣限制**：GitHub 只保留 90 天 run 紀錄，尾端只看得到 08-27／28 這一次事故，任何
   「最大＝X」都是這次事故的函數而非平台上界；家族內尚有約 10 支帶 cron 的 workflow 未抽，
   「>10h 2 筆」是下界不是全集。
@@ -226,14 +234,15 @@ IBKR Flex 與富邦 `fubon_neo` 唯讀帳務（私人報表只放 `$AISC_PRIVATE
   改動前行為：假日隔晚起頂列顯示「資料缺漏」，一路持續到下一個交易日記帳為止（例：週五假日 09-25 → 09-26 起經整個週末
   到 09-29 那列寫入）。Playwright 以行事曆 404 對跑 origin/main，頁面 innerHTML（去 script）逐字相同。
   行事曆讀不到時，看門狗與 Worker `/status` 同樣會從假日隔天起判 STALE／red，理由相同。颱風臨時停市 TWSE 事後才補進行事曆，當天仍可能記一列空手。
-- 測試**不是 pytest 套件、也沒有任何 CI 在跑**：`walkforward/test_shadow.py`、`walkforward/test_holidays.py`、`audit/tests_audit.py` 與 node 腳本 `test_frontend_holidays.mjs`
-  是四支獨立可執行的離線腳本（免 token 免網路），要靠人手動跑。
+- 測試**不是 pytest 套件、也沒有任何 CI 在跑**：`walkforward/test_shadow.py`、`walkforward/test_holidays.py`、`walkforward/test_catchup.py`、`audit/tests_audit.py` 與 node 腳本 `test_frontend_holidays.mjs`
+  是五支獨立可執行的離線腳本（免 token 免網路），要靠人手動跑。
 
 ## 驗證方式
 
 ```bash
 python3 walkforward/test_shadow.py   # 影子出場模擬離線單元測試（免 token 免網路）
 python3 walkforward/test_holidays.py # 國定假日判定＋兩支 main 的跳過路徑（假行事曆注入，免 token 免網路）
+python3 walkforward/test_catchup.py  # 漏記補記／漏記檢查（免 token 免網路）
 python3 audit/tests_audit.py         # 稽核引擎回歸測試（免 token 免網路；pytest 亦可）
 node test_frontend_holidays.mjs      # 前端 ledgerStatus 接休市行事曆＋fail-open 與改動前逐字相同（抽 index.html 函式，免網路）
 python3 -m http.server 8000          # 前端本機驗證：三區塊渲染、頂列狀態、console 零 error
