@@ -27,6 +27,8 @@
 # 任何「最大＝X」都是這次事故的函數、不是平台上界; 家族內尚有約 10 支帶 cron 的 workflow
 # 未抽, 「>10h 2 筆」是下界不是全集。本檔原寫「常態延遲 1~2 小時」與實測不符, 已更正。
 # 腳本冪等: 同日已記帳即跳過; tick 未落地則本班放棄、由下一班或隔日補。
+# 2026-12-26 起: 延遲過台北隔日 12:00 而滾掉的日子, 由之後任一班自動補記(walkforward/catchup.py);
+# 補不回來的由「漏記檢查」步驟告警。上文「永久漏記」指改版前行為。
 name: walkforward
 on:
   schedule:
@@ -38,6 +40,11 @@ permissions:
   contents: write
   issues: write    # 失敗告警開 issue 用
 
+# 兩班可能前後腳被釋出; 排隊執行, 避免同時補記互相衝突
+concurrency:
+  group: walkforward-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   ledger:
     runs-on: ubuntu-latest
@@ -46,6 +53,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.ref_name }}   # 排隊後執行時取分支最新, 不用觸發當下的舊 commit
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -60,6 +68,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add walkforward/ledger.csv
+          [ -f walkforward/backfill_log.csv ] && git add walkforward/backfill_log.csv
           if git diff --staged --quiet; then
             echo "無新記帳, 不 commit"; exit 0
           fi
@@ -80,7 +89,7 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
           # 影子 CSV 首日(2026-09-07)之前尚不存在, git add 不存在的路徑會 exit 128
-          for f in walkforward/ledger_shadow_1rbe.csv walkforward/ledger_shadow_1rbe_ts.csv; do
+          for f in walkforward/ledger_shadow_1rbe.csv walkforward/ledger_shadow_1rbe_ts.csv walkforward/backfill_log.csv; do
             [ -f "$f" ] && git add "$f"
           done
           if git diff --staged --quiet; then
@@ -92,6 +101,11 @@ jobs:
             git pull --rebase && sleep $((i*3))
           done
           exit 1
+
+      # 漏記檢查: 補記與 commit 之後仍缺任何過去的交易日 → 失敗 → 下一步開 issue 告警。
+      # 看門狗只看帳冊末列日期, 中間的洞(2026-12-01/09/10/14)它看不到, 所以在這裡查。
+      - name: 漏記檢查
+        run: python walkforward/check_gaps.py
 
       - name: Notify failure
         # cancelled 也要告警：跑一半被取消（GitHub 端異常或誤按）同樣代表該場沒產出，
