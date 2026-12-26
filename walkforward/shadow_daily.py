@@ -135,7 +135,7 @@ def simulate_day(target, todo, past=False):
         # 補記時只用 15:00 前的 tick 選近月: 當晚夜盤 tick 事後才落地, 結算日會把近月換成次月,
         # 與當天正常班選到的不同(2026-09-16、11-18 重算實測)。正常班選法不動。
         sel = df[df["date"].astype(str).str.slice(11, 19) < "15:00:00"] if past else df
-        if sel.empty:
+        if past and sel.empty:
             print(f"{tstr} 日盤 tick 空, 本班不記帳"); return {}
         near = sel.groupby("contract_date")["volume"].sum().idxmax()
         df = df[df["contract_date"] == near].copy()
