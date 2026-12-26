@@ -56,7 +56,7 @@ def mat(paths, prevc, opens=None, tradable=None, dates=None) -> dict:
     prevc = np.array(prevc, float)
     ok = ~np.isnan(prevc) if tradable is None else np.array(tradable, bool)
     dates = dates or [(D(2026, 1, 5) + dt.timedelta(days=i)).isoformat() for i in range(n)]
-    return dict(n=n, C=C, Op=Op, H=H, L=L, V=V, O=Op[:, 0].copy(), prevc=prevc, tradable=ok,
+    return dict(n=n, C=C, Op=Op, H=H, L=L, V=V, Vol=np.ones_like(C), O=Op[:, 0].copy(), prevc=prevc, tradable=ok,
                 trade_date=dates, usdate=dates, dst=[False] * n, why=[""] * n)
 
 
@@ -65,8 +65,8 @@ def calm(n=14, O=10000.0, move=0.001):
     return [[O * (1 + move)] * N for _ in range(n)], [O] * n, [O] * n
 
 
-def with_calm(path, prevc=10000.0, O=10000.0, n=14):
-    p, pc, op = calm(n)
+def with_calm(path, prevc=10000.0, O=10000.0, n=14, move=0.001):
+    p, pc, op = calm(n, move=move)
     return mat(p + [path], pc + [prevc], opens=op + [O])
 
 
@@ -100,7 +100,7 @@ def test_nyse_holidays_known_dates():
               D(2026, 7, 4), D(2026, 7, 5)]
     for d in closed:
         assert m.nyse_closed(d), d
-    opened = [D(2021, 12, 31), D(2026, 12, 24), D(2026, 11, 27), D(2026, 7, 2), D(2026, 12, 28), D(2025, 7, 3), D(2027, 7, 2)]
+    opened = [D(2027, 12, 31), D(2026, 12, 24), D(2026, 11, 27), D(2026, 7, 2), D(2026, 12, 28), D(2025, 7, 3), D(2027, 7, 2)]
     for d in opened:
         assert not m.nyse_closed(d), d
 
@@ -172,6 +172,23 @@ def test_tradable_flags_and_prev_close():
     assert S["prevc"][1] == 10000 and S["prevc"][3] == 10020 and S["prevc"][4] == 10030 and np.isnan(S["prevc"][5])
 
 
+def test_prev_close_is_last_slot_of_previous_night():
+    a = night(D(2026, 7, 6), [10000 + k for k in range(N)])
+    ss, _ = m.build_sessions(pd.concat([a, night(D(2026, 7, 7))]))
+    assert m.to_matrix(ss)["prevc"][1] == 10389
+
+
+def test_vwap_is_volume_weighted_typical_price_from_us_open():
+    s = dict(trade_date="2026-07-07", usdate="2026-07-06", dst=True, contract="x",
+             o=np.full(N, 100.0), h=np.full(N, 100.0), l=np.full(N, 100.0), c=np.full(N, 100.0), v=np.zeros(N))
+    s["h"][0], s["l"][0], s["c"][0], s["v"][0] = 106.0, 100.0, 103.0, 1.0      # 典型價 103、量 1
+    s["h"][2], s["l"][2], s["c"][2], s["v"][2] = 112.0, 109.0, 112.0, 3.0      # 典型價 111、量 3
+    V = m.to_matrix([s])["V"][0]
+    assert V[0] == 103 and V[1] == 103 and abs(V[2] - (103 + 3 * 111) / 4) < 1e-9 and abs(V[-1] - 109) < 1e-9
+    z = dict(s, v=np.zeros(N))
+    assert (m.to_matrix([z])["V"][0] == z["c"]).all()          # 整晚沒量 → 用收盤價
+
+
 def test_night_after_us_holiday_uses_last_us_session():
     ss, skipped = m.build_sessions(pd.concat([night(D(2026, 6, 18)), night(D(2026, 6, 19)), night(D(2026, 6, 22))]))
     S = m.to_matrix(ss)
@@ -227,10 +244,43 @@ def test_n1_no_trade_without_14_prior_nights_or_when_not_tradable():
     assert len(m.band_trades(with_calm(path))) == 1
 
 
-def test_n1_band_ignores_current_night():
-    # 當夜自己的大波動不能放寬自己的帶子：前 14 夜雜訊 0.1%，當夜 +0.5% 就該進場
-    T = m.band_trades(with_calm(steps((20, 10000), (370, 10050))))
-    assert len(T) == 1 and T.iloc[0].entry == 10050
+def test_n1_band_uses_exactly_the_14_previous_nights():
+    # 前 14 夜裡最早那一夜雜訊 1%、其餘 0.1% → σ＝(1%＋13×0.1%)/14≈0.164%，上緣≈10016.4。
+    # 當夜收 10012：在帶內、不做。若把當夜算進去（或少看最早那一夜），帶子會變窄而誤進場。
+    p, pc, op = calm(14)
+    p[0] = [10000 * 1.01] * N
+    path = steps((20, 10000), (370, 10012))
+    assert m.band_trades(mat(p + [path], pc + [10000.0], opens=op + [10000.0])).empty
+    T = m.band_trades(mat(p + [steps((20, 10000), (370, 10017))], pc + [10000.0], opens=op + [10000.0]))
+    assert len(T) == 1 and T.iloc[0].entry == 10017
+
+
+def test_n1_noise_is_absolute_move():
+    # 前 14 夜都是 −0.1%：雜訊幅度仍是 0.1%（取絕對值），10005 在帶內不做
+    assert m.band_trades(with_calm(steps((20, 10000), (370, 10005)), move=-0.001)).empty
+    assert len(m.band_trades(with_calm(steps((20, 10000), (370, 10050)), move=-0.001))) == 1
+
+
+def test_n1_short_needs_vwap_confirmation():
+    # 一開盤殺到 9800 再回到 9980：低於下緣（9990）但高於均價 → 不做
+    assert m.band_trades(with_calm(steps((25, 9800), (365, 9980)))).empty
+
+
+def test_n1_entry_is_next_bar_open_not_signal_close():
+    # 檢查那一根（第 30 根）收 10050，下一根開盤跳到 10060 → 成交價是 10060
+    S = with_calm(steps((20, 10000), (370, 10050)))
+    S["Op"][-1, 30] = 10060.0
+    T = m.band_trades(S)
+    assert T.iloc[0].entry == 10060 and T.iloc[0].tin == 30
+    S["Op"][-1, m.FLAT + 1] = 10040.0          # 平倉那一根開盤
+    assert m.band_trades(S).iloc[0].exit == 10040
+
+
+def test_frozen_constants():
+    assert (m.N_MIN, m.MIN_BARS, m.LOOKBACK, m.FLAT) == (390, 300, 14, 384)
+    assert m.CHECKS == (29, 59, 89, 119, 149, 179, 209, 239, 269, 299, 329, 359)
+    assert (m.N2_SIG, m.N2_IN, m.N2_OUT, m.N2_THR) == (359, 360, 389, 1.0)
+    assert (m.JUDGE_END, m.COSTS, m.MIN_TRADES, m.T_MIN, m.YEAR_MIN_TRADES) == ("2026-12-24", (5, 10), 100, 2.0, 20)
 
 
 # ---------------- N2 ----------------
@@ -319,6 +369,58 @@ def test_judge_fails_when_profit_is_three_trades():
     assert v == "未通過" and "未過" in lines[4]
 
 
+def test_judge_year_rule_boundaries():
+    ok = [40, 40, -20, 40] * 5                  # 20 筆、每筆 +25
+    bad19, bad20 = [-40] * 19, [-40] * 20
+    big = [100, 100, -20] * 20
+    # 兩個負的年份：一個 19 筆（不算）、一個 20 筆（算）→ 只有一年為負 → 過；兩個都 20 筆 → 未過
+    v, lines = m.judge(trades_df(bad19 + bad20 + ok + big, [2023] * 19 + [2024] * 20 + [2025] * 20 + [2026] * 60))
+    assert "未過" not in lines[3]
+    v, lines = m.judge(trades_df(bad20 + bad20 + ok + big, [2023] * 20 + [2024] * 20 + [2025] * 20 + [2026] * 60))
+    assert "未過" in lines[3]
+    # 只有一個年份達 20 筆 → 未過；2026 不到 20 筆 → 未過
+    v, lines = m.judge(trades_df(big + big, [2026] * 120))
+    assert "未過" in lines[3]
+    v, lines = m.judge(trades_df(big + big + [50] * 19, [2024] * 60 + [2025] * 60 + [2026] * 19))
+    assert "未過" in lines[3]
+
+
+def test_judge_concentration_rule_alone_decides_and_uses_one_percent():
+    # 1000 筆：990 筆各 +4 點（扣 5 點 −1）、10 筆各 +705 點，平均分在三年。
+    # 扣 5 點每筆 +6、t 約 2.7、扣 10 點 +1、三年皆正 → 前四項都過；拿掉最賺的 1%（10 筆）後每筆 −1 → 只有第 5 項未過。
+    pts, years = [], []
+    for i in range(1000):
+        pts.append(705 if i % 100 == 50 else 4)
+        years.append(2024 + i % 3)
+    v, lines = m.judge(trades_df(pts, years))
+    assert v == "未通過" and "拿掉最賺的 10 筆" in lines[4] and "未過" in lines[4]
+    assert all("未過" not in x for x in lines[:4])
+
+
+def test_forward_trades_do_not_affect_verdict():
+    base = trades_df([40, 40, -20] * 40, [2024] * 40 + [2025] * 40 + [2026] * 40)
+    fwd = trades_df([-5000] * 30, [2027] * 30)
+    fwd["usdate"] = [f"2026-12-{25 + i % 6:02d}#{i}" for i in range(30)]      # 12/25～12/30：都在判定截止日之後
+    fwd["y"] = "2026"
+    edge = base.iloc[:1].assign(usdate="2026-12-24")                          # 截止日當天算判定樣本
+    L1, b1 = m.section("X", pd.concat([base, edge]))
+    L2, b2 = m.section("X", pd.concat([base, edge, fwd]))
+    assert b1 == b2 and b1.startswith("通過｜121 筆") and any("前推" in x for x in L2) and not any("前推" in x for x in L1)
+    jt, ft = m.split(pd.concat([base, edge, fwd]))
+    assert len(jt) == 121 and len(ft) == 30
+
+
+def test_thin_fill_flags():
+    S = with_calm(steps((20, 10000), (370, 10050)))
+    assert not m.band_trades(S).thin.iloc[0]
+    S["Vol"][-1, 30] = 0                       # 進場那一分鐘沒成交
+    assert m.band_trades(S).thin.iloc[0]
+    S2 = n2_mat(10150, 10160, 10190, 10200)
+    assert not m.close_trades(m.close_days(S2)).thin.iloc[0]
+    S2["Vol"][0, m.N2_OUT] = 0
+    assert m.close_trades(m.close_days(S2)).thin.iloc[0]
+
+
 def test_judge_fails_on_low_t():
     rng = np.random.default_rng(7)
     pts = list(rng.normal(0, 300, 300))
@@ -359,6 +461,127 @@ def test_end_to_end_report_runs_and_separates_forward_nights():
     short = m.run(pd.concat(bars), full=False)[0]
     assert "| 年 |" in md and "| 年 |" not in short and "前推（" not in short and "15:35" not in short
     assert short.split("## 三、結論")[1] == md.split("## 三、結論")[1] and len(short) < len(md)
+
+
+# ---------------- 照規格另寫的逐筆迴圈版（不共用被測程式的任何函式），和被測程式逐筆比對 ----------------
+REF_CLOSED = {D(2026, 9, 7), D(2026, 11, 26), D(2026, 12, 25), D(2027, 1, 1), D(2027, 1, 18)}
+REF_EARLY = {D(2026, 11, 27), D(2026, 12, 24)}
+
+
+def ref_closed(d):
+    return d.weekday() >= 5 or d in REF_CLOSED
+
+
+def ref_engine(b: pd.DataFrame):
+    nights = []
+    for td, g in b.groupby("trade_date"):
+        rows = sorted((pd.Timestamp(t).to_pydatetime(), o, h, l, c, v)
+                      for t, o, h, l, c, v in zip(g.ts, g.open, g.high, g.low, g.close, g.volume))
+        starts = {t.date() if t.hour >= 15 else t.date() - dt.timedelta(days=1) for t, *_ in rows}
+        if len(starts) != 1 or g.contract.nunique() != 1:
+            continue
+        day = starts.pop()
+        if ref_closed(day) or day in REF_EARLY:
+            continue
+        u0 = dt.datetime(day.year, day.month, day.day, 21 if day < D(2026, 11, 1) else 22, 30)   # 2026-11-01 回冬令
+        grid, pre = {}, None
+        for t, o, h, l, c, v in rows:
+            if t < u0:
+                pre = c
+                continue
+            k = int((t - u0).total_seconds()) // 60
+            if k < 390:
+                grid[k] = (o, h, l, c, v)
+        if pre is None or len(grid) < 300 or min(grid) >= 6 or max(grid) <= 379:
+            continue
+        s, last = dict(day=day, con=g.contract.iloc[0], o=[], h=[], l=[], c=[], v=[]), pre
+        for k in range(390):
+            o, h, l, c, v = grid.get(k, (last, last, last, last, 0.0))
+            for key, val in zip("ohlcv", (o, h, l, c, v)):
+                s[key].append(val)
+            last = c
+        nights.append(s)
+    n1, n2 = [], []
+    for x in range(1, len(nights)):
+        s, p = nights[x], nights[x - 1]
+        prev = s["day"] - dt.timedelta(days=1)
+        while ref_closed(prev):
+            prev -= dt.timedelta(days=1)
+        if p["day"] != prev or p["con"] != s["con"]:
+            continue
+        P, us = p["c"][389], s["day"].isoformat()
+        R = s["c"][359] / P - 1
+        if R != 0:
+            d = 1 if R > 0 else -1
+            n2.append((us, d, s["o"][360], s["o"][389], d * (s["o"][389] - s["o"][360])))
+        if x < 14:
+            continue
+        O, pos, ep, ei, pv, vv, vwap = s["o"][0], 0, None, None, 0.0, 0.0, []
+        for i in range(390):
+            pv += (s["h"][i] + s["l"][i] + s["c"][i]) / 3 * s["v"][i]
+            vv += s["v"][i]
+            vwap.append(pv / vv if vv > 0 else s["c"][i])
+        for minute in range(30, 361, 30):
+            i = minute - 1
+            sig = sum(abs(nights[y]["c"][i] / nights[y]["o"][0] - 1) for y in range(x - 14, x)) / 14
+            c = s["c"][i]
+            want = 1 if (c > max(O, P) * (1 + sig) and c > vwap[i]) else -1 if (c < min(O, P) * (1 - sig) and c < vwap[i]) else 0
+            if want != pos:
+                px = s["o"][i + 1]
+                if pos:
+                    n1.append((us, pos, ei, i + 1, ep, px, pos * (px - ep)))
+                pos, ep, ei = want, px, i + 1
+        if pos:
+            n1.append((us, pos, ei, 385, ep, s["o"][385], pos * (s["o"][385] - ep)))
+    return [s["day"].isoformat() for s in nights], n1, n2
+
+
+def random_bars(seed: int) -> pd.DataFrame:
+    """2026-08-03～2027-01-20 的夜盤：隨機走勢、開盤不等於前收、隨機缺分鐘、偶爾整段缺、每月換約、少數台灣休市日。"""
+    rng = np.random.default_rng(seed)
+    frames, d, px = [], D(2026, 8, 3), 20000.0
+    while d <= D(2027, 1, 20):
+        if d.weekday() < 5 and rng.random() > 0.03:
+            ts = pd.date_range(dt.datetime(d.year, d.month, d.day, 15, 0), periods=841, freq="1min")
+            c = np.round(px * np.cumprod(1 + rng.normal(rng.normal(0, 0.00003), 0.0006 * (3 if rng.random() < 0.15 else 1), 841)))
+            o = np.r_[px, c[:-1]] + rng.integers(-3, 4, 841)
+            h, l = np.maximum(o, c) + rng.integers(0, 4, 841), np.minimum(o, c) - rng.integers(0, 4, 841)
+            keep = rng.random(841) > 0.05
+            r = rng.random()
+            if r < 0.03:
+                keep[rng.integers(300, 841):] = False
+            elif r < 0.06:
+                keep[:rng.integers(300, 600)] = False
+            f = pd.DataFrame(dict(ts=ts, open=o, high=h, low=l, close=c, volume=rng.integers(1, 200, 841).astype(float)))[keep]
+            nxt = d + dt.timedelta(days=1)
+            while nxt.weekday() >= 5:
+                nxt += dt.timedelta(days=1)
+            f["trade_date"], f["session"] = nxt.isoformat(), "night"
+            f["contract"] = f"{nxt.year}{nxt.month:02d}" if nxt.day <= 16 else f"{nxt.year + nxt.month // 12}{nxt.month % 12 + 1:02d}"
+            frames.append(f)
+            px = float(c[-1]) * (1 + rng.normal(0, 0.006))
+        d += dt.timedelta(days=1)
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_matches_independent_loop_implementation_on_random_data():
+    total1 = total2 = 0
+    for seed in (11, 12, 13):
+        b = random_bars(seed)
+        ref_nights, r1, r2 = ref_engine(b)
+        ss, _ = m.build_sessions(b)
+        S = m.to_matrix(ss)
+        assert S["usdate"] == ref_nights
+        t1, t2 = m.band_trades(S), m.close_trades(m.close_days(S))
+        a1 = pd.DataFrame(r1, columns=["usdate", "d", "tin", "tout", "entry", "exit", "pts"])
+        a2 = pd.DataFrame(r2, columns=["usdate", "d", "entry", "exit", "pts"])
+        assert len(a1) == len(t1) and len(a2) == len(t2)
+        for col in a1.columns:
+            assert (a1[col].values == t1[col].values).all(), col
+        for col in a2.columns:
+            assert (a2[col].values == t2[col].values).all(), col
+        total1, total2 = total1 + len(t1), total2 + len(t2)
+    assert total1 > 100 and total2 > 150        # 真的有比到東西
 
 
 def test_empty_input_does_not_crash():

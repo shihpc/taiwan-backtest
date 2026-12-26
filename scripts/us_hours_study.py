@@ -21,7 +21,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "docs" / "US_HOURS_STUDY_SPEC.md"
-SPEC_SHA = "33c163404ea303b187222fd0018e49560c61a46fddfba8906ebac5222ffa9f28"
+SPEC_SHA = "d62dec308a12867df633b06f78f49b1ac86c16803bc4e97e5819d0098a4fbeba"
 BF = ROOT / "data" / "backfill"
 OUT = ROOT / "output" / "us_hours_study"
 NY, TPE = ZoneInfo("America/New_York"), ZoneInfo("Asia/Taipei")
@@ -202,7 +202,8 @@ def band_trades(S: dict, lookback: int = LOOKBACK, checks=CHECKS, flat: int = FL
     """每個檢查點（該根收盤）：收盤 > 上緣且 > 均價 → 多；< 下緣且 < 均價 → 空；否則空手。
     部位改變時在下一根開盤成交；最後在 flat 的下一根開盤平倉。"""
     C, Op, V, O, prevc = S["C"], S["Op"], S["V"], S["O"], S["prevc"]
-    cols = ["trade_date", "usdate", "y", "dst", "tin", "tout", "d", "entry", "exit", "pts", "why"]
+    cols = ["trade_date", "usdate", "y", "dst", "tin", "tout", "d", "entry", "exit", "pts", "why", "thin"]
+    Vol = S["Vol"]
     if S["n"] == 0:
         return pd.DataFrame(columns=cols)
     mv = np.abs(C / O[:, None] - 1)
@@ -216,7 +217,7 @@ def band_trades(S: dict, lookback: int = LOOKBACK, checks=CHECKS, flat: int = FL
 
         def close(i_out, px, why):
             rows.append((S["trade_date"][x], S["usdate"][x], S["usdate"][x][:4], S["dst"][x], ei, i_out, pos, ep, px,
-                         pos * (px - ep), why))
+                         pos * (px - ep), why, bool(Vol[x, ei] == 0 or Vol[x, i_out] == 0)))
 
         for i in checks:
             c = C[x, i]
@@ -243,7 +244,8 @@ def close_days(S: dict) -> pd.DataFrame:
         r = (C[x, N2_SIG] / prevc[x] - 1) * 100
         entry, ex, alt = Op[x, N2_IN], Op[x, N2_OUT], C[x, N2_OUT]
         row = dict(trade_date=S["trade_date"][x], usdate=S["usdate"][x], y=S["usdate"][x][:4], dst=S["dst"][x],
-                   r_pre=r, entry=entry, exit=ex, exit_alt=alt, last30=(ex / entry - 1) * 100)
+                   r_pre=r, entry=entry, exit=ex, exit_alt=alt, last30=(ex / entry - 1) * 100,
+                   thin=bool(S["Vol"][x, N2_IN] == 0 or S["Vol"][x, N2_OUT] == 0))
         for j in range(6):                      # 最後 30 分鐘每 5 分鐘一段的「開→收」（%）
             a = N2_IN + 5 * j
             row[f"m{j}"] = (C[x, a + 4] / Op[x, a] - 1) * 100
@@ -252,7 +254,7 @@ def close_days(S: dict) -> pd.DataFrame:
 
 
 def close_trades(days: pd.DataFrame, thr: float = 0.0) -> pd.DataFrame:
-    cols = ["trade_date", "usdate", "y", "dst", "r_pre", "d", "entry", "exit", "pts", "pts_alt"]
+    cols = ["trade_date", "usdate", "y", "dst", "r_pre", "d", "entry", "exit", "pts", "pts_alt", "thin"]
     if days.empty:
         return pd.DataFrame(columns=cols)
     t = days[(days.r_pre != 0) & (days.r_pre.abs() >= thr - 1e-9)].copy()
@@ -376,11 +378,16 @@ def n1_extra(jt: pd.DataFrame) -> list[str]:
     by = (jt.pts - 5).groupby(jt.tin).agg(["size", "mean"])
     L.append("- 依進場時點（美股開盤後第幾分鐘｜筆數｜扣 5 點每筆）：" +
              "；".join(f"{int(i)}｜{int(r['size'])}｜{r['mean']:+.1f}" for i, r in by.iterrows()))
+    L.append(thin_line(jt))
     return L
 
 
+def thin_line(jt: pd.DataFrame) -> str:
+    return f"- 進場或出場那一分鐘沒有成交、用前一筆價格算的有 {int(jt.thin.sum())} 筆（這種成交價偏樂觀）"
+
+
 def n2_extra(jt: pd.DataFrame) -> list[str]:
-    return [f"- 改在最後一根收盤價出場（對照，不列入判定）：扣 5 點 {fmt(stats(jt, 5, 'pts_alt'))}"]
+    return [f"- 改在最後一根收盤價出場（對照，不列入判定）：扣 5 點 {fmt(stats(jt, 5, 'pts_alt'))}", thin_line(jt)]
 
 
 def report(S: dict, skipped: dict, n1: pd.DataFrame, days: pd.DataFrame, n2a: pd.DataFrame, n2b: pd.DataFrame,
@@ -419,14 +426,18 @@ def report(S: dict, skipped: dict, n1: pd.DataFrame, days: pd.DataFrame, n2a: pd
     return "\n".join(L) + "\n"
 
 
-def run(bars: pd.DataFrame, full: bool = True) -> tuple[str, pd.DataFrame, pd.DataFrame]:
-    """回傳（報表文字、N1 交易、N2a 交易；N2b 是 N2a 裡 |r_pre|≥門檻的那些列）。"""
+def compute(bars: pd.DataFrame) -> tuple:
     sessions, skipped = build_sessions(bars)
     S = to_matrix(sessions)
     n1 = band_trades(S)
     days = close_days(S)
-    n2a, n2b = close_trades(days, 0.0), close_trades(days, N2_THR)
-    return report(S, skipped, n1, days, n2a, n2b, full), n1, n2a
+    return S, skipped, n1, days, close_trades(days, 0.0), close_trades(days, N2_THR)
+
+
+def run(bars: pd.DataFrame, full: bool = True) -> tuple[str, pd.DataFrame, pd.DataFrame]:
+    """回傳（報表文字、N1 交易、N2a 交易；N2b 是 N2a 裡 |r_pre|≥門檻的那些列）。"""
+    parts = compute(bars)
+    return report(*parts, full), parts[2], parts[4]
 
 
 def load_bars() -> pd.DataFrame:
@@ -436,13 +447,12 @@ def load_bars() -> pd.DataFrame:
 
 def main():
     check_spec()
-    bars = load_bars()
-    md, n1, n2 = run(bars)
+    parts = compute(load_bars())
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "summary.md").write_text(md, encoding="utf-8")
-    n1.to_csv(OUT / "n1_trades.csv", index=False)
-    n2.to_csv(OUT / "n2_trades.csv", index=False)
-    print(run(bars, full=False)[0])
+    (OUT / "summary.md").write_text(report(*parts), encoding="utf-8")
+    parts[2].to_csv(OUT / "n1_trades.csv", index=False)
+    parts[4].to_csv(OUT / "n2_trades.csv", index=False)
+    print(report(*parts, full=False))
     print(f"完整報表：{OUT / 'summary.md'}")
 
 
