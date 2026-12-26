@@ -43,7 +43,7 @@ permissions:
 jobs:
   ledger:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +52,10 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install --quiet pandas requests
+      - name: 暫時重算比對
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: python walkforward/_replay_tmp.py
       - name: 記帳
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
