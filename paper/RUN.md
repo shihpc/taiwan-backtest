@@ -42,3 +42,11 @@ CRON_TZ=Asia/Taipei
 - 輸出 `cp2_days.csv`（每個交易日一列）、`cp2_ledger.csv`（每筆交易一列）、`cp2_summary.md`，都在 .gitignore，不推公開 repo。
 - 判定：2026-12-25 起最早的 30 筆，四項門檻寫在規格第六節；未滿 30 筆只顯示累計。
 - 測試：`python3 paper/test_cp2_shadow.py`（合成逐筆、假 FinMind，不連網）；安裝腳本 `bash paper/test_install_cp2_shadow.sh`（假 crontab、暫存 HOME）。
+
+## v3-SL 風控疊加紀錄（2026-12-27 新增，只記錄、不下單）
+規格：risk-overlay-spec.md（凍結，`risk_overlay.py` 跑前核對 sha256）。從紙上帳或前推帳事後算出「週停損 −1%、回落 3% 減半、停機線 7.1%」的疊加帳，
+基準 2 口微台；回落減半的恢復條件同時記兩版（A：回落 <3% 恢復；B：回到高點才恢復）。**不改紙上執行器、不動 cron、不碰任何帳冊。**
+
+- 看紙上帳的疊加：`cd ~/taiwan-backtest && git pull && python3 paper/risk_overlay.py`（預設讀 `paper/paper_ledger.csv`、從 2026-12-21 起算，結果寫 `paper/risk_overlay_summary.md` 與 `paper/risk_overlay.csv`，都在 .gitignore）。
+- 看前推帳的疊加（不用主機，repo 裡就有帳冊）：`python3 paper/risk_overlay.py --ledger walkforward/ledger.csv --start 2026-09-07 --out-dir /tmp/ro`。
+- 測試：`python3 paper/test_risk_overlay.py`（合成帳冊，不連網）。
