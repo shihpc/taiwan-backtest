@@ -47,11 +47,17 @@ def load_rows(path: Path, start: str):
         px = _num(r.get("entry_px"))
         if px:
             c3 = _num(r.get("pnl_cost3"))
-            pts = c3 if c3 is not None else (_num(r.get("pnl_sim")) or 0.0) - 3.0
+            sim = _num(r.get("pnl_sim"))
+            if c3 is None and sim is None:
+                sys.exit(f"{r['date']} 有進場價但沒有損益，停止")
+            pts = c3 if c3 is not None else sim - 3.0
             out.append(dict(date=r["date"], traded=True, pts=pts, r=pts / px))
         else:
             out.append(dict(date=r["date"], traded=False, pts=0.0, r=0.0))
     out.sort(key=lambda x: x["date"])
+    dates = [x["date"] for x in out]
+    if len(dates) != len(set(dates)):
+        sys.exit("帳冊有重複日期，停止")
     return out
 
 
@@ -70,6 +76,9 @@ class Overlay:
         self.half_days = 0
         self.ntd = 0.0
 
+    def is_halted(self):
+        return self.halted or (self.peak - self.eq) >= HALT - EPS
+
     def step(self, row):
         y, w, _ = dt.date.fromisoformat(row["date"]).isocalendar()
         wk = (y, w)
@@ -84,8 +93,6 @@ class Overlay:
         elif self.week_acc <= WEEK_STOP + EPS:
             u = 0
             flags.append("week_stop")
-            if row["traded"]:
-                self.week_stops.add(wk)
         else:
             if self.restore == "below":
                 self.half = dd >= HALF_DD - EPS
@@ -102,6 +109,8 @@ class Overlay:
         c = row["r"] * u / BASE_UNITS if row["traded"] else 0.0
         self.eq += c
         self.week_acc += c
+        if self.week_acc <= WEEK_STOP + EPS:
+            self.week_stops.add(wk)  # 當週已實現 ≤ −1% 就算一週（含週五才跨線）
         self.peak = max(self.peak, self.eq)
         self.mdd = min(self.mdd, self.eq - self.peak)
         ntd = row["pts"] * NTD_PER_PT * u if row["traded"] else 0.0
@@ -112,10 +121,11 @@ class Overlay:
 
 def run(rows):
     a, b = Overlay("below"), Overlay("peak")
-    base = peak = mdd = 0.0
+    base = peak = mdd = base_ntd = 0.0
     out = []
     for row in rows:
         base += row["r"]
+        base_ntd += row["pts"] * NTD_PER_PT * BASE_UNITS if row["traded"] else 0.0
         peak = max(peak, base)
         mdd = min(mdd, base - peak)
         ra, rb = a.step(row), b.step(row)
@@ -130,7 +140,7 @@ def run(rows):
                         f"cum_{tag}": round(res["cum"], 6), f"dd_{tag}": round(res["dd"], 6),
                         f"ntd_{tag}": round(res["ntd"], 1)})
         out.append(rec)
-    return out, dict(base_cum=base, base_mdd=mdd), a, b
+    return out, dict(base_cum=base, base_mdd=mdd, base_ntd=base_ntd), a, b
 
 
 def write(out, base, a, b, out_dir: Path, ledger: Path):
@@ -149,14 +159,14 @@ def write(out, base, a, b, out_dir: Path, ledger: Path):
         f"- 帳冊：{ledger.name}；期間：{out[0]['date'] if out else '—'} ～ {out[-1]['date'] if out else '—'}；交易 {n} 筆",
         "- 成本口徑：每筆來回 5 點；報酬為佔指數比例，基準 2 口微台",
         "",
-        "| 版本 | 累計報酬 | 最大回落 | 週停損週數 | 減半交易日 | 停機線 | 累計新台幣（微台） |",
+        "| 版本 | 累計報酬 | 最大回落 | 週停損觸發週數 | 減半交易日 | 停機線 | 累計新台幣（微台） |",
         "| --- | --- | --- | --- | --- | --- | --- |",
-        f"| 原版（恆 2 口） | {pct(base['base_cum'])} | {pct(base['base_mdd'])} | — | — | — | — |",
+        f"| 原版（恆 2 口） | {pct(base['base_cum'])} | {pct(base['base_mdd'])} | — | — | — | {base['base_ntd']:,.0f} |",
     ]
     for tag, o, name in (("A", a, "A 版（回落 <3% 恢復）"), ("B", b, "B 版（回到高點才恢復）")):
         lines.append(f"| {name} | {pct(o.eq)} | {pct(o.mdd)} | {len(o.week_stops)} | {o.half_days} | "
-                     f"{'已觸發' if o.halted else '未觸發'} | {o.ntd:,.0f} |")
-    lines += ["", "規格：paper/risk-overlay-spec.md。模擬研究紀錄，非投資建議。", ""]
+                     f"{'已觸發' if o.is_halted() else '未觸發'} | {o.ntd:,.0f} |")
+    lines += ["", "units 欄＝當天實際下的口數（空手日為 0，flags 仍顯示當時的風控狀態）。", "", "規格：paper/risk-overlay-spec.md。模擬研究紀錄，非投資建議。", ""]
     (out_dir / "risk_overlay_summary.md").write_text("\n".join(lines))
 
 
@@ -166,6 +176,12 @@ def main(argv=None):
     ap.add_argument("--start", default="2026-12-21")
     ap.add_argument("--out-dir", default=str(HERE))
     a = ap.parse_args(argv)
+    try:
+        dt.date.fromisoformat(a.start)
+    except ValueError:
+        sys.exit("--start 要寫成 YYYY-MM-DD")
+    if len(a.start) != 10:
+        sys.exit("--start 要寫成 YYYY-MM-DD")
     check_spec()
     ledger = Path(a.ledger)
     if not ledger.exists():
