@@ -105,6 +105,10 @@
   到 `data/backfill/mtx_kbar_day.parquet`（要 sponsor token；逐日快取可續跑；和日資料、既有逐筆回補對不上就不產生合併檔），後者照 `docs/LONG_HISTORY_SPEC.md`（核對 sha256）
   把「帶量突破開盤區間」與「雜訊帶順勢」兩條寫死的規則放到沒被看過的 2011～2023-08-13 判定，只輸出統計到 `output/long_history_study/`；
   判定六項寫死、未通過不調參；本地沒有這段資料，只能在主機跑；離線測試 `python3 scripts/test_long_history_study.py`。
+  LH1 主機結果（2026-12-27）：資料 3,906 天四項校驗全過，帶量突破、雜訊帶順勢都未通過，量能條件沒有顯示出用處，已結案。
+  `long_history_study2.py`（2026-12-28 新增）：長期檢驗之二 LH2——用同一份 2011 年起的分 K，把收盤前順勢 CP2（13:44 整出場）與 09:45 突破規則 A（含中線停損＋停利 0.8% 版）
+  原樣放到這兩條規則沒跑過的 2011～2023-08-13 各判定一次；規則直接呼叫 `close_push_study`、`open_hour_study` 的函式，照 `docs/LONG_HISTORY_2_SPEC.md`（核對 sha256），
+  只輸出統計到 `output/long_history_study2/`；判定六項寫死、不調參，CP2 影子紀錄的判定規則不受影響；離線測試 `python3 scripts/test_long_history_study2.py`。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
 - `audit/`：2026-09-05 獨立稽核——`AUDIT-REPORT.md`（報告）、`engine.py`（獨立重現引擎）、
   `run_*.py`、`research_spec.md`（事前判準）、`tests_audit.py`（離線回歸測試）、`out/`（稽核產出）。
