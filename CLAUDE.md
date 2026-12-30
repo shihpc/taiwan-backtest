@@ -109,6 +109,7 @@
   `long_history_study2.py`（2026-12-28 新增）：長期檢驗之二 LH2——用同一份 2011 年起的分 K，把收盤前順勢 CP2（13:44 整出場）與 09:45 突破規則 A（含中線停損＋停利 0.8% 版）
   原樣放到這兩條規則沒跑過的 2011～2023-08-13 各判定一次；規則直接呼叫 `close_push_study`、`open_hour_study` 的函式，照 `docs/LONG_HISTORY_2_SPEC.md`（核對 sha256），
   只輸出統計到 `output/long_history_study2/`；判定六項寫死、不調參，CP2 影子紀錄的判定規則不受影響；離線測試 `python3 scripts/test_long_history_study2.py`。
+  LH2 主機結果（2026-12-30）：CP2、規則 A、A-mid-tp 三個都未通過，已結案；CP2 影子紀錄照常累積、30 筆判定規則不變。
 - `output/`：上述腳本的結果 CSV（`v2_results.csv`…`v18_bracket_modern.csv` 等）。
 - `audit/`：2026-09-05 獨立稽核——`AUDIT-REPORT.md`（報告）、`engine.py`（獨立重現引擎）、
   `run_*.py`、`research_spec.md`（事前判準）、`tests_audit.py`（離線回歸測試）、`out/`（稽核產出）。
