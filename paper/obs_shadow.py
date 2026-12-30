@@ -30,7 +30,7 @@ import fetch_mtx_kbar as fk  # noqa: E402  小台分 K 的整理方式（kbar_da
 import open_hour_study as ohs  # noqa: E402  規則 A 的原研究函式
 
 SPEC = HERE / "obs-shadow-spec.md"
-SPEC_SHA = "e07ac4841d12fb74a8ae655d07a734ca0403e2e9effdfb7f9132c3396091cf84"
+SPEC_SHA = "b20890b8bfcec963f37da90ae31ff8c77e0407a9f74c1d02512f45e0663f0cae"
 SEED = HERE / "obs_taiex_seed.csv"
 SEED_SHA = "f735ac26063c64008219099d3aaacdbda04c833ac25c4eb331edf0297482dcdf"
 TPE = ZoneInfo("Asia/Taipei")
@@ -43,7 +43,7 @@ PROBE_AGE = 8                 # A 資料檢查用的交易日至少要這麼多�
 READY_HM = (15, 0)            # 當天台北 15:00 以後才處理當天
 SEED_TOL = 1.0                # 來源對照種子檔的容許差（點）
 PX_TOL = 0.011                # 重算進場價和帳冊相比的容許差
-TAIEX_LAST_HM = "13:25"
+TAIEX_LAST_HM = "13:30"       # 13:25～13:29 是集合競價前的數值，不能當收盤
 SOURCES = ("kbar", "daily")   # 加權指數收盤的來源，依序試
 A_LAST_HM = "13:44"
 # L、B
@@ -188,15 +188,17 @@ def load_seed() -> dict:
 
 
 def taiex_close_of(rows: list, d: str) -> tuple[float, str] | None:
-    """TaiwanStockKBar（TAIEX）的回傳 → 日期等於 d 的 (最後一根收盤, 最後一根時間 HH:MM)。沒有可用資料回 None。"""
+    """TaiwanStockKBar（TAIEX）的回傳 → 日期等於 d、依時間最後那一根的 (收盤, 時間 HH:MM)。
+    沒有當天的列，或最後那一根的收盤不是正數，回 None（不退而求其次用更早的一根）。"""
     best = None
     for r in rows or []:
         if str(r.get("date", ""))[:10] != d:      # 只收當天的列（回傳別天或一段區間都不算）
             continue
         hm = fk.norm_hm(r.get("minute", ""))
-        c = fnum(r.get("close"))
-        if math.isfinite(c) and c > 0 and (best is None or hm >= best[1]):
-            best = (c, hm)
+        if best is None or hm >= best[1]:
+            best = (fnum(r.get("close")), hm)
+    if best is None or not math.isfinite(best[0]) or best[0] <= 0:
+        return None
     return best
 
 
@@ -353,9 +355,16 @@ def evaluate_a(prev: pd.DataFrame, today: pd.DataFrame, d: str, tdays: list[str]
                      net=round((pts - COSTS_A[0]) / r["entry"] * 100, 6), phase="新")
 
 
+def is_settle(d: str) -> bool:
+    """每月第三個週三（和原研究 load_days 的結算日定義相同）。"""
+    t = pd.Timestamp(d)
+    return ohs.third_wed(t.year, t.month).strftime("%Y-%m-%d") == d
+
+
 def probe_a(tdays: list[str], now: dt.datetime, token, getter) -> list[str]:
-    """還沒記到任何一天時的資料檢查：抓一個 PROBE_AGE 天以前的交易日，確認分 K 完整；沒過就丟例外。另回報最近一個交易日到了沒（只是訊息）。"""
-    old = [d for d in tdays if (now.date() - dt.date.fromisoformat(d)).days >= PROBE_AGE]
+    """還沒記到任何一天時的資料檢查：抓一個 PROBE_AGE 天以前、不是結算日的交易日，確認分 K 完整；沒過就丟例外。
+    另回報最近一個交易日到了沒（只是訊息，抓不到也不影響）。"""
+    old = [d for d in tdays if (now.date() - dt.date.fromisoformat(d)).days >= PROBE_AGE and not is_settle(d)]
     notes = []
     if old:
         k = fetch_kbar(token, old[-1], getter)
@@ -365,8 +374,11 @@ def probe_a(tdays: list[str], now: dt.datetime, token, getter) -> list[str]:
         notes.append(f"A 資料檢查：{old[-1]} 的分 K {n} 根、到 {A_LAST_HM}")
     ready = [d for d in tdays if now >= dt.datetime(*map(int, d.split("-")), *READY_HM, tzinfo=TPE)]
     if ready and (not old or ready[-1] != old[-1]):
-        k = fetch_kbar(token, ready[-1], getter)
-        last = k.hm.max() if len(k) else "還沒有"
+        try:
+            k = fetch_kbar(token, ready[-1], getter)
+            last = k.hm.max() if len(k) else "還沒有"
+        except (RuntimeError, ValueError, PermissionError) as e:
+            last = f"抓不到（{type(e).__name__}）"
         notes.append(f"A 資料檢查：最近的交易日 {ready[-1]} 分 K 最後一根 {last}")
     return notes
 
@@ -388,6 +400,13 @@ def run_a(tdays: list[str], now: dt.datetime, token, getter, od: Path) -> list[s
         dd = dt.date.fromisoformat(d)
         if now < dt.datetime(dd.year, dd.month, dd.day, *READY_HM, tzinfo=TPE):
             break
+        skip = "結算日" if is_settle(d) else ("結算次日" if i > 0 and is_settle(tdays[i - 1]) else None)
+        if skip:                                   # 規則本來就不評估；不抓分 K（結算日近月只到 13:30，不能卡在這裡）
+            row = dict(date=d, status=skip)
+            append_csv(days_path, A_DAY_COLS, row)
+            done[d], last = row, d
+            notes.append(f"A：{d} {skip}")
+            continue
         stale = (now.date() - dd).days > A_STALE_DAYS
         today = fetch_kbar(token, d, getter)
         if not len(today) or today.hm.max() < A_LAST_HM:
