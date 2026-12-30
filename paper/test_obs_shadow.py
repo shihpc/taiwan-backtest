@@ -75,8 +75,9 @@ def gap_day(d, base, direction=1, contract="202701"):
 class Fake:
     """假的 FinMind。tdays＝交易日；taiex＝{日: (收盤, 最後一根時間)}；daily＝{日: 收盤}；mtx＝{日: rows}。"""
 
-    def __init__(self, tdays, taiex=None, daily=None, mtx=None, fail=()):
+    def __init__(self, tdays, taiex=None, daily=None, mtx=None, fail=(), taiex_rows=None, daily_rows=None):
         self.tdays, self.taiex, self.daily, self.mtx, self.fail = tdays, taiex or {}, daily or {}, mtx or {}, set(fail)
+        self.taiex_rows, self.daily_rows = taiex_rows or {}, daily_rows or {}      # 直接指定回傳列（測回傳別天、區間、0）
         self.calls = []
 
     def __call__(self, url, params=None, headers=None, timeout=None):
@@ -89,8 +90,12 @@ class Fake:
         elif ds == "TaiwanStockKBar":
             c = self.taiex.get(d)
             data, status = ([dict(date=d, minute="09:00:00", close=1.0), dict(date=d, minute=c[1] + ":00", close=c[0])] if c else []), 200
+            if d in self.taiex_rows:
+                data = self.taiex_rows[d]
         elif ds == "TaiwanStockPrice":
             data, status = ([dict(date=d, close=self.daily[d])] if d in self.daily else []), 200
+            if d in self.daily_rows:
+                data = self.daily_rows[d]
         elif ds == "TaiwanFuturesKBar":
             data, status = self.mtx.get(d, []), 200
         else:
@@ -125,6 +130,18 @@ class TestSpec(unittest.TestCase):
     def test_sha_matches(self):
         self.assertEqual(hashlib.sha256(o.SPEC.read_bytes()).hexdigest(), o.SPEC_SHA)
 
+    def test_seed_sha_and_check(self):
+        self.assertEqual(hashlib.sha256(o.SEED.read_bytes()).hexdigest(), o.SEED_SHA)
+        o.check_spec()
+        for name in ("SPEC_SHA", "SEED_SHA"):
+            old = getattr(o, name)
+            setattr(o, name, "0" * 64)
+            try:
+                with self.assertRaises(SystemExit):
+                    o.check_spec()
+            finally:
+                setattr(o, name, old)
+
     def test_no_order_code(self):
         src = (HERE / "obs_shadow.py").read_text(encoding="utf-8").lower()
         for w in ("shioaji", "place_order", "ibkr", "broker", "requests.post"):
@@ -132,9 +149,10 @@ class TestSpec(unittest.TestCase):
 
     def test_constants_match_spec(self):
         spec = o.SPEC.read_text(encoding="utf-8")
-        for s in ("2026-12-31", "2029-12-31", "2032-12-31", "2036-12-31", "取最早的 30 筆", "取最早的 5 筆", "0.05%", "MA60 × 0.98", "低 8% 以上"):
+        for s in ("2026-12-31", "2029-12-31", "2032-12-31", "2036-12-31", "取最早的 30 筆", "取最早的 5 筆", "0.05%", "MA60 × 0.98", "低 8% 以上", "超過 30 天", "超過 7 天", "8 天以前", "13:25"):
             self.assertIn(s, spec)
         self.assertEqual((o.FWD_START, o.CROSS_FROM, o.GAP_T, o.COSTS_A, o.COST_SWING), ("2026-12-31", "2026-12-02", 1.0, (5.0, 10.0), 0.05))
+        self.assertEqual((o.STALE_DAYS, o.A_STALE_DAYS, o.PROBE_AGE, o.TAIEX_LAST_HM, o.A_LAST_HM, o.READY_HM), (7, 30, 8, "13:25", "13:44", (15, 0)))
         self.assertEqual(o.JUDGE, {"A": dict(n=30, deadline="2029-12-31"), "L": dict(n=5, deadline="2032-12-31"), "B": dict(n=5, deadline="2036-12-31")})
         self.assertEqual((o.L_WINDOW, o.L_MAXHOLD, o.L_EXIT, o.B_WINDOW, o.B_DROP, o.B_MAXHOLD), (250, 120, 0.98, 40, -0.08, 30))
 
@@ -218,6 +236,12 @@ class TestSwingRules(unittest.TestCase):
         want = float(np.mean([C[i + 30] / C[i] - 1 for i in range(121, N - 30)]) * 100 - 0.05)
         self.assertAlmostEqual(o.random_benchmark(S, [30]), want, places=9)
         self.assertAlmostEqual(o.random_benchmark(S, [30, 0]), (want - 0.05) / 2, places=9)
+        # 只用到指定日期（含）為止的收盤
+        cut = "2015-06-30"
+        n = sum(1 for d in S["D"] if d <= cut)
+        want2 = float(np.mean([C[i + 30] / C[i] - 1 for i in range(121, n - 30)]) * 100 - 0.05)
+        self.assertAlmostEqual(o.random_benchmark(S, [30], upto=cut), want2, places=9)
+        self.assertNotAlmostEqual(want, want2, places=3)
 
 
 TD = ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-04", "2027-01-05", "2027-01-06"]
@@ -273,6 +297,42 @@ class TestTaiex(Base):
         tx["2026-12-30"] = (38800.0, "13:25")
         o.update_taiex(TD[:4], at("2027-01-08"), "tok", Fake(TD, taiex=tx), self.od)
         self.assertEqual(len(o.read_csv(self.od / "obs_taiex.csv")), 2)
+
+    def test_stale_boundary(self):
+        tx = {SEED_END: (SEED[SEED_END], "13:30")}
+        _, n7 = o.update_taiex(TD, at("2027-01-06"), "tok", Fake(TD, taiex=tx), self.od)      # 12/30 之後第 7 天
+        _, n8 = o.update_taiex(TD, at("2027-01-07"), "tok", Fake(TD, taiex=tx), self.od)      # 第 8 天
+        self.assertFalse(any("⚠" in n for n in n7))
+        self.assertTrue(any("⚠" in n for n in n8))
+
+    def test_kbar_rows_for_other_dates_or_zero_are_ignored(self):
+        ok = {SEED_END: (SEED[SEED_END], "13:30")}
+        stale = [dict(date="2026-12-29", minute="13:30:00", close=38774.44)]                    # 要 12/30，回的是 12/29
+        _, notes = o.update_taiex(TD, at("2026-12-30"), "tok", Fake(TD, taiex=ok, taiex_rows={"2026-12-30": stale}), self.od)
+        self.assertFalse((self.od / "obs_taiex.csv").exists())
+        self.assertTrue(any("還沒到" in n for n in notes))
+        rng = [dict(date=x, minute="13:30:00", close=39000.0 + i) for i, x in enumerate(["2026-12-30", "2026-12-31", "2027-01-04"])]   # 回一整段
+        o.update_taiex(TD[:5], at("2027-01-04"), "tok", Fake(TD, taiex=ok, taiex_rows={x: rng for x in ("2026-12-30", "2026-12-31", "2027-01-04")}), self.od)
+        self.assertEqual([(r["date"], float(r["close"])) for r in o.read_csv(self.od / "obs_taiex.csv")],
+                         [("2026-12-30", 39000.0), ("2026-12-31", 39001.0), ("2027-01-04", 39002.0)])
+        zero = [dict(date="2027-01-05", minute="13:30:00", close=0.0)]
+        o.update_taiex(TD[:6], at("2027-01-05"), "tok", Fake(TD, taiex=ok, taiex_rows={"2027-01-05": zero}), self.od)
+        self.assertEqual(len(o.read_csv(self.od / "obs_taiex.csv")), 3)
+        self.assertEqual(o.taiex_close_of([dict(date="2027-01-05 13:30:00", minute="13:30:00", close=5.0), dict(date="2027-01-05", minute="13:31", close=0)], "2027-01-05"), (5.0, "13:30"))
+
+    def test_daily_rows_for_other_dates_or_zero_are_ignored(self):
+        f = Fake(TD, daily={SEED_END: SEED[SEED_END]}, daily_rows={"2026-12-30": [dict(date="2026-12-29", close=38774.44)]}, fail={"TaiwanStockKBar"})
+        o.update_taiex(TD, at("2026-12-30"), "tok", f, self.od)
+        self.assertFalse((self.od / "obs_taiex.csv").exists())
+        f = Fake(TD, daily={SEED_END: SEED[SEED_END]}, daily_rows={"2026-12-30": [dict(date="2026-12-30", close=0)]}, fail={"TaiwanStockKBar"})
+        o.update_taiex(TD, at("2026-12-30"), "tok", f, self.od)
+        self.assertFalse((self.od / "obs_taiex.csv").exists())
+
+    def test_unparseable_kbar_falls_back(self):
+        bad = [dict(date=SEED_END, minute="??", close=38774.44)]
+        f = Fake(TD, taiex_rows={SEED_END: bad}, daily={SEED_END: SEED[SEED_END], "2026-12-30": 38801.0})
+        o.update_taiex(TD, at("2026-12-30"), "tok", f, self.od)
+        self.assertEqual(o.read_csv(self.od / "obs_taiex.csv")[0]["src"], "daily")
 
     def test_today_before_ready_time_not_fetched(self):
         tx = {SEED_END: (SEED[SEED_END], "13:30"), "2026-12-30": (38800.0, "13:30")}
@@ -344,7 +404,8 @@ class TestRecordSwing(Base):
 
 
 def mtx_world():
-    mtx = {"2026-12-30": flat_day("2026-12-30", 20000.0), "2026-12-31": gap_day("2026-12-31", 20000.0, 1),
+    mtx = {"2026-12-28": flat_day("2026-12-28", 20000.0), "2026-12-29": flat_day("2026-12-29", 20000.0),
+           "2026-12-30": flat_day("2026-12-30", 20000.0), "2026-12-31": gap_day("2026-12-31", 20000.0, 1),
            "2027-01-04": flat_day("2027-01-04", 20500.0), "2027-01-05": gap_day("2027-01-05", 20500.0, -1),
            "2027-01-06": flat_day("2027-01-06", 20000.0)}
     return mtx
@@ -382,6 +443,34 @@ class TestA(Base):
         s["G"] = (s["o"][0] - s["P"]) / s["P"] * 100
         r = o.ohs.rule_breakout(s, 1.0, "09:45", False, "收盤", "far")
         self.assertEqual((tr["px"], tr["ref"], tr["d"], tr["why"]), (r["entry"], r["exit"], r["d"], r["why"]))
+
+    def test_calls_original_rule_with_frozen_arguments(self):
+        w = mtx_world()
+        prev, today = o.fk.kbar_day(w["2026-12-30"], "2026-12-30"), o.fk.kbar_day(w["2026-12-31"], "2026-12-31")
+        seen, orig = [], o.ohs.rule_breakout
+        o.ohs.rule_breakout = lambda s, *a: (seen.append((s["hm"][0], s["o"][0], s["P"], a)), orig(s, *a))[1]
+        try:
+            o.evaluate_a(prev, today, "2026-12-31", TD)
+        finally:
+            o.ohs.rule_breakout = orig
+        self.assertEqual(seen, [("08:45", 20300.0, 20000.0, (1.0, "09:45", False, "收盤", "far"))])
+
+    def test_opening_bar_is_0845(self):
+        rows = gap_day("2026-12-31", 20000.0, 1)
+        rows[0].update(open=20500.0, high=20500.0)                       # 08:45 那根開在 +2.5%
+        prev, today = o.fk.kbar_day(flat_day("2026-12-30", 20000.0), "2026-12-30"), o.fk.kbar_day(rows, "2026-12-31")
+        self.assertEqual(o.evaluate_a(prev, today, "2026-12-31", TD)[0]["gap"], 2.5)
+
+    def test_gate_is_inclusive_at_1500(self):
+        o.run_a(TD[:4], at("2026-12-31", (15, 0)), "tok", Fake(TD, mtx=mtx_world()), self.od)
+        self.assertEqual(len(o.read_csv(self.od / "obs_a_days.csv")), 1)
+
+    def test_day_appearing_late_is_not_backfilled(self):
+        td = [d for d in TD if d != "2027-01-04"]
+        o.run_a(td, at("2027-01-06"), "tok", Fake(td, mtx=mtx_world()), self.od)
+        notes = o.run_a(TD, at("2027-01-06"), "tok", Fake(TD, mtx=mtx_world()), self.od)
+        self.assertNotIn("2027-01-04", [r["date"] for r in o.read_csv(self.od / "obs_a_days.csv")])
+        self.assertTrue(any("不回頭補記" in n for n in notes))
 
     def test_stop_exit(self):
         rows = gap_day("2026-12-31", 20000.0, 1)
@@ -423,7 +512,9 @@ class TestA(Base):
         notes = o.run_a(TD, at("2027-01-05"), "tok", Fake(TD, mtx=w), self.od)
         self.assertFalse((self.od / "obs_a_days.csv").exists())
         self.assertTrue(any("還沒到齊" in n for n in notes))
-        o.run_a(TD, at("2027-01-08"), "tok", Fake(TD, mtx=w), self.od)
+        o.run_a(TD, at("2027-01-30"), "tok", Fake(TD, mtx=w), self.od)      # 第 30 天：還在等
+        self.assertFalse((self.od / "obs_a_days.csv").exists())
+        o.run_a(TD, at("2027-01-31"), "tok", Fake(TD, mtx=w), self.od)      # 第 31 天：記缺資料、往下走
         days = o.read_csv(self.od / "obs_a_days.csv")
         self.assertEqual([(r["date"], r["status"]) for r in days][:2], [("2026-12-31", "缺資料"), ("2027-01-04", "前一日缺資料")])
         self.assertEqual([r["key"] for r in self.led()], ["2027-01-05"])
@@ -493,6 +584,40 @@ class TestJudge(unittest.TestCase):
         self.assertEqual((v, "未過" in lines[0], "未過" in lines[2], "未過" in lines[3]), ("未通過", False, False, True))
         # 勝率剛好 50% 算過；剛好 5 點（淨 0）不算贏
         self.assertNotIn("未過", self.j("A", a_rows([500] * 15 + [5] * 15))[1][3])
+
+    def test_a_costs_and_boundaries(self):
+        # 剛好 5 點（淨 0）不算贏：14 筆大賺 + 16 筆剛好 5 點 → 勝率 46.7%
+        self.assertIn("未過", self.j("A", a_rows([500] * 14 + [5] * 16))[1][3])
+        # 拿掉最賺一筆後要「扣 5 點」仍為正：其餘每筆 +3 點 → 扣成本為 −2
+        v, lines = self.j("A", a_rows([1000] + [3] * 29))
+        self.assertEqual(("未過" in lines[0], "未過" in lines[2]), (False, True))
+        # 剛好等於 0 不算過
+        self.assertIn("未過", self.j("A", a_rows([5] * 30))[1][0])
+        self.assertIn("未過", self.j("A", a_rows([10] * 30))[1][1])
+        self.assertIn("未過", self.j("A", a_rows([100] + [5] * 29))[1][2])
+        # 期限當天的交易算數
+        rows = a_rows([50] * 29) + a_rows([50], start="2029-12-31")
+        self.assertEqual(self.j("A", rows, today="2030-02-01")[0], "通過觀察期")
+
+    def test_swing_takes_earliest_by_exit_and_freezes_benchmark(self):
+        rows = swing_rows("L", [5] * 5)
+        late = [dict(rule="L", key="2026-12-02", event="進場", date="2027-01-10", d=1, px=10000, phase="新"),      # 最早進場、最晚出場 → 不在前 5 筆
+                dict(rule="L", key="2026-12-02", event="出場", date="2031-12-01", d=1, px=10000, why="到期", days=120, net=-90, phase="新")]
+        self.assertEqual(self.j("L", late + rows, today="2032-01-01")[0], "通過觀察期")
+        # 基準只用到第 5 筆出場日：之後行情怎麼走都不改變已出的判定
+        c = dict(SEED)
+        d = dt.date(2031, 4, 1)
+        px = 38774.44
+        for _ in range(1500):
+            px *= 1.01
+            c[str(d)] = px
+            d += dt.timedelta(days=1)
+        S2 = o.series(c)
+        rows5 = [{k: str(v) for k, v in r.items()} for r in swing_rows("L", [1.5] * 5)]
+        a = o.judge("L", rows5, "2040-01-01", self.S)
+        b = o.judge("L", rows5, "2040-01-01", S2)
+        self.assertEqual(a, b)
+        self.assertEqual(o.random_benchmark(S2, [30] * 5, upto="2031-03-15"), o.random_benchmark(self.S, [30] * 5))
 
     def test_a_uses_first_30_only_and_ignores_old_and_late(self):
         rows = a_rows([50] * 30) + a_rows([-5000] * 5, start="2027-03-01")
@@ -567,10 +692,41 @@ class TestRunAndReport(Base):
         self.assertIn("⚠ A 這次沒有更新", md)
         self.assertEqual(len(o.read_csv(self.od / "obs_taiex.csv")), 5)
 
+    def test_probe_blocks_a_when_old_bars_incomplete(self):
+        f = self.world()
+        f.mtx["2026-12-29"] = flat_day("2026-12-29", 20000.0, upto="13:00")     # 2027-01-06 往前至少 8 天的最後一個交易日
+        md, rc = o.run(at("2027-01-06"), f, "tok")
+        self.assertEqual(rc, 1)
+        self.assertIn("A 的分 K 資料檢查沒過", md)
+        self.assertFalse((self.od / "obs_a_days.csv").exists())
+        self.assertEqual(len(o.read_csv(self.od / "obs_taiex.csv")), 5)          # L、B 照常
+
+    def test_probe_notes_and_runs_once(self):
+        f = self.world()
+        md, rc = o.run(at("2026-12-30"), f, "tok")                               # 安裝當晚：A 還沒有可記的日子
+        self.assertEqual(rc, 0)
+        self.assertIn("A 資料檢查：最近的交易日 2026-12-30 分 K 最後一根 13:44", md)
+        self.assertNotIn("資料檢查沒過", md)
+        o.run(at("2027-01-06"), f, "tok")
+        n = len(f.calls)
+        md, rc = o.run(at("2027-01-06"), f, "tok")                               # 已有紀錄後不再檢查
+        self.assertNotIn("A 資料檢查", md)
+        self.assertEqual([c for c in f.calls[n:] if c[0] == "TaiwanFuturesKBar"], [])
+
+    def test_calendar_window_follows_the_slower_file(self):
+        f = self.world()
+        o.run(at("2027-01-06"), f, "tok")
+        (self.od / "obs_taiex.csv").write_text("date,close,src\n2026-12-30,38800.0,kbar\n", encoding="utf-8")   # 指數停在 12/30、A 已到 1/6
+        f.calls.clear()
+        o.run(at("2027-01-06"), f, "tok")
+        self.assertEqual([c[2] for c in f.calls if c[0] == "TaiwanFuturesDaily"], ["2026-12-16"])
+
     def test_report_offline_on_empty_dir(self):
         md = o.report(at("2026-12-30"))
         self.assertIn("A：還沒有記到任何交易日", md)
         self.assertIn("最近一次季線跌破半年線：2026-12-02", md)
+        self.assertIn("B：2026-12-17 收盤 38,267.23 已進場［安裝前］，帳冊還沒記", md)
+        self.assertNotIn("B：等待中", md)
 
     def test_trading_days_window(self):
         f = Fake(TD)

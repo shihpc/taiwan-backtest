@@ -60,6 +60,7 @@ CRON_TZ=Asia/Taipei
 - 看結果：`cat ~/taiwan-backtest/paper/obs_summary.md`；手動補跑：`~/.local/bin/obs_shadow_cron.sh`。
 - 輸出 `obs_ledger.csv`（L、B 進場與出場各一列，A 每筆一列）、`obs_a_days.csv`（A 每個交易日一列）、`obs_taiex.csv`（種子檔之後的加權指數收盤）、`obs_summary.md`，都在 .gitignore，不推公開 repo。
 - 加權指數歷史收盤在 `obs_taiex_seed.csv`（2005-01-03～2026-12-29，和 L、B 原研究同一份）；第一次執行會拿 2026-12-29 對照資料來源，對不上就不記 L、B 並結束碼 1（安裝會停在實跑那一步）。
+- A 還沒記到任何一天之前，每次執行會先抓一個 8 天以前的交易日確認小台分 K 完整（摘要「這次執行」會有「A 資料檢查」）；當日分 K 沒到齊就等，超過 30 天才記缺資料。
 - 新舊分界 2026-12-31：之前進場的標「安裝前」（目前有一筆 B，12/17 進場），只列出、不列入判定。
 - 判定：A 取最早 30 筆（扣 5 點為正、扣 10 點為正、拿掉最賺一筆仍為正、勝率 ≥50%；只算到 2029-12-31）；L、B 各取最早 5 筆（為正、拿掉最賺一筆仍為正、高於同持有天數任意進場；L 到 2032-12-31、B 到 2036-12-31）。
 - 測試：`python3 paper/test_obs_shadow.py`（假 FinMind，不連網）；安裝腳本 `bash paper/test_install_obs_shadow.sh`（假 crontab、暫存 HOME）。

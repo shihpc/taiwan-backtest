@@ -30,13 +30,16 @@ import fetch_mtx_kbar as fk  # noqa: E402  小台分 K 的整理方式（kbar_da
 import open_hour_study as ohs  # noqa: E402  規則 A 的原研究函式
 
 SPEC = HERE / "obs-shadow-spec.md"
-SPEC_SHA = "3b67f5bdcf11293bf960b0e636898ab9d49385425cf41f3cab5231d0633d8f91"
+SPEC_SHA = "e07ac4841d12fb74a8ae655d07a734ca0403e2e9effdfb7f9132c3396091cf84"
 SEED = HERE / "obs_taiex_seed.csv"
+SEED_SHA = "f735ac26063c64008219099d3aaacdbda04c833ac25c4eb331edf0297482dcdf"
 TPE = ZoneInfo("Asia/Taipei")
 
 FWD_START = "2026-12-31"      # 進場日在這天（含）以後算「新」；A 從這天開始記
 CROSS_FROM = "2026-12-02"     # 只看這天（含）以後的交叉
-STALE_DAYS = 7
+STALE_DAYS = 7                # 加權指數：超過就在摘要示警（不跳過）
+A_STALE_DAYS = 30             # A：分 K 超過這麼多天仍不完整才記缺資料
+PROBE_AGE = 8                 # A 資料檢查用的交易日至少要這麼多天以前
 READY_HM = (15, 0)            # 當天台北 15:00 以後才處理當天
 SEED_TOL = 1.0                # 來源對照種子檔的容許差（點）
 PX_TOL = 0.011                # 重算進場價和帳冊相比的容許差
@@ -62,6 +65,8 @@ TAIEX_COLS = ["date", "close", "src"]
 def check_spec():
     if hashlib.sha256(SPEC.read_bytes()).hexdigest() != SPEC_SHA:
         sys.exit("obs-shadow-spec.md 的 sha256 和寫定值不同，停止")
+    if not SEED.exists() or hashlib.sha256(SEED.read_bytes()).hexdigest() != SEED_SHA:
+        sys.exit("obs_taiex_seed.csv 不見了或 sha256 和寫定值不同，停止")
 
 
 def outdir() -> Path:
@@ -162,9 +167,10 @@ def swing_trades(S: dict, cross_from: str = CROSS_FROM) -> list[dict]:
     return out
 
 
-def random_benchmark(S: dict, days: list[int]) -> float:
-    """「同樣持有天數、任意一天進場」的平均報酬（%，扣同樣成本），各筆取平均。"""
-    C, N = S["C"], S["N"]
+def random_benchmark(S: dict, days: list[int], upto: str | None = None) -> float:
+    """「同樣持有天數、任意一天進場」的平均報酬（%，扣同樣成本），各筆取平均。只用到 upto（含）為止的收盤。"""
+    C = S["C"]
+    N = S["N"] if upto is None else int(np.searchsorted(np.array(S["D"]), upto, side="right"))
     vals = []
     for h in days:
         h = int(h)
@@ -181,13 +187,15 @@ def load_seed() -> dict:
     return {r["date"]: float(r["close"]) for r in read_csv(SEED)}
 
 
-def taiex_close_of(rows: list) -> tuple[float, str] | None:
-    """TaiwanStockKBar（TAIEX）一天的回傳 → (最後一根收盤, 最後一根時間 HH:MM)。沒有資料回 None。"""
+def taiex_close_of(rows: list, d: str) -> tuple[float, str] | None:
+    """TaiwanStockKBar（TAIEX）的回傳 → 日期等於 d 的 (最後一根收盤, 最後一根時間 HH:MM)。沒有可用資料回 None。"""
     best = None
     for r in rows or []:
+        if str(r.get("date", ""))[:10] != d:      # 只收當天的列（回傳別天或一段區間都不算）
+            continue
         hm = fk.norm_hm(r.get("minute", ""))
         c = fnum(r.get("close"))
-        if math.isfinite(c) and (best is None or hm >= best[1]):
+        if math.isfinite(c) and c > 0 and (best is None or hm >= best[1]):
             best = (c, hm)
     return best
 
@@ -195,7 +203,7 @@ def taiex_close_of(rows: list) -> tuple[float, str] | None:
 def fetch_taiex_day(token, d: str, src: str, getter=None) -> float | None:
     """某一天的加權指數收盤；資料還沒有（或 K 棒還沒到收盤）回 None。"""
     if src == "kbar":
-        got = taiex_close_of(bf.api_get(dict(dataset="TaiwanStockKBar", data_id="TAIEX", start_date=d), token, getter=getter))
+        got = taiex_close_of(bf.api_get(dict(dataset="TaiwanStockKBar", data_id="TAIEX", start_date=d), token, getter=getter), d)
         return got[0] if got and got[1] >= TAIEX_LAST_HM else None
     rows = bf.api_get(dict(dataset="TaiwanStockPrice", data_id="TAIEX", start_date=d, end_date=d), token, getter=getter)
     for r in rows or []:
@@ -211,7 +219,7 @@ def pick_source(token, seed: dict, getter=None) -> tuple[str, float]:
     for src in SOURCES:
         try:
             c = fetch_taiex_day(token, seed_end, src, getter)
-        except (RuntimeError, PermissionError) as e:
+        except (RuntimeError, PermissionError, ValueError) as e:
             seen.append(f"{src}：{e}")
             continue
         if c is not None and abs(c - seed[seed_end]) <= SEED_TOL:
@@ -345,6 +353,24 @@ def evaluate_a(prev: pd.DataFrame, today: pd.DataFrame, d: str, tdays: list[str]
                      net=round((pts - COSTS_A[0]) / r["entry"] * 100, 6), phase="新")
 
 
+def probe_a(tdays: list[str], now: dt.datetime, token, getter) -> list[str]:
+    """還沒記到任何一天時的資料檢查：抓一個 PROBE_AGE 天以前的交易日，確認分 K 完整；沒過就丟例外。另回報最近一個交易日到了沒（只是訊息）。"""
+    old = [d for d in tdays if (now.date() - dt.date.fromisoformat(d)).days >= PROBE_AGE]
+    notes = []
+    if old:
+        k = fetch_kbar(token, old[-1], getter)
+        n = int(((k.hm >= "08:45") & (k.hm <= A_LAST_HM)).sum()) if len(k) else 0
+        if n < ohs.MIN_BARS or k.hm.max() < A_LAST_HM:
+            raise RuntimeError(f"A 的分 K 資料檢查沒過：{old[-1]} 只有 {n} 根、最後一根 {k.hm.max() if len(k) else '—'}")
+        notes.append(f"A 資料檢查：{old[-1]} 的分 K {n} 根、到 {A_LAST_HM}")
+    ready = [d for d in tdays if now >= dt.datetime(*map(int, d.split("-")), *READY_HM, tzinfo=TPE)]
+    if ready and (not old or ready[-1] != old[-1]):
+        k = fetch_kbar(token, ready[-1], getter)
+        last = k.hm.max() if len(k) else "還沒有"
+        notes.append(f"A 資料檢查：最近的交易日 {ready[-1]} 分 K 最後一根 {last}")
+    return notes
+
+
 def run_a(tdays: list[str], now: dt.datetime, token, getter, od: Path) -> list[str]:
     days_path, ledger_path = od / "obs_a_days.csv", od / "obs_ledger.csv"
     done = {r["date"]: r for r in read_csv(days_path)}
@@ -362,7 +388,7 @@ def run_a(tdays: list[str], now: dt.datetime, token, getter, od: Path) -> list[s
         dd = dt.date.fromisoformat(d)
         if now < dt.datetime(dd.year, dd.month, dd.day, *READY_HM, tzinfo=TPE):
             break
-        stale = (now.date() - dd).days > STALE_DAYS
+        stale = (now.date() - dd).days > A_STALE_DAYS
         today = fetch_kbar(token, d, getter)
         if not len(today) or today.hm.max() < A_LAST_HM:
             if not stale:
@@ -371,7 +397,7 @@ def run_a(tdays: list[str], now: dt.datetime, token, getter, od: Path) -> list[s
             row = dict(date=d, n_bars=len(today), last_hm=(today.hm.max() if len(today) else ""), status="缺資料")
             append_csv(days_path, A_DAY_COLS, row)
             done[d], last = row, d
-            notes.append(f"A：{d} 超過 {STALE_DAYS} 天分 K 仍不完整，記為缺資料")
+            notes.append(f"A：{d} 超過 {A_STALE_DAYS} 天分 K 仍不完整，記為缺資料")
             continue
         prev = fetch_kbar(token, tdays[i - 1], getter) if i > 0 else None
         row, tr = evaluate_a(prev, today, d, tdays)
@@ -423,7 +449,7 @@ def judge(rule: str, led: list[dict], today: str, S: dict | None = None) -> tupl
                  f"4. 扣 5 點勝率 ≥50%：{((p - COSTS_A[0]) > 0).mean() * 100:.1f}% → {'過' if c[3] else '未過'}"]
     else:
         x = [t["net"] for t in use]
-        bench = random_benchmark(S, [t["days"] for t in use]) if S is not None else float("nan")
+        bench = random_benchmark(S, [t["days"] for t in use], upto=use[-1]["exit"]) if S is not None else float("nan")
         c = [bool(np.mean(x) > 0), bool(ex_best(x) > 0), bool(math.isfinite(bench) and np.mean(x) > bench)]
         lines = [f"1. 扣 {COST_SWING}% 平均每筆 >0：{np.mean(x):+.2f}% → {'過' if c[0] else '未過'}",
                  f"2. 拿掉最賺一筆後平均仍 >0：{ex_best(x):+.2f}% → {'過' if c[1] else '未過'}",
@@ -445,9 +471,12 @@ def swing_status(S: dict, led: list[dict]) -> list[str]:
     L.append(f"- 最近一次季線跌破半年線：{D[t]}（收盤 {C[t]:,.2f}），至今 {i - t} 個交易日。")
     ent = {(r["rule"], r["key"]): r for r in led if r["event"] == "進場"}
     ext = {(r["rule"], r["key"]): r for r in led if r["event"] == "出場"}
+    calc = {(x["rule"], x["key"]): x for x in swing_trades(S)}
     for rule, win in (("B", B_WINDOW), ("L", L_WINDOW)):
         k = (rule, D[t])
-        if k in ext:
+        if k not in ent and k in calc:             # 規則已進場但帳冊還沒有這一筆（還沒執行過 run）
+            L.append(f"- {rule}：{calc[k]['entry']} 收盤 {calc[k]['px']:,.2f} 已進場［{phase_of(calc[k]['entry'])}］，帳冊還沒記，下次執行會補記。")
+        elif k in ext:
             L.append(f"- {rule}：這次交叉的交易已在 {ext[k]['date']} 出場（{ext[k]['why']}，淨 {fnum(ext[k]['net']):+.2f}%）［{ent[k]['phase']}］。")
         elif k in ent:
             e = ent[k]
@@ -495,7 +524,7 @@ def report(now: dt.datetime | None = None, notes: list[str] | None = None, error
         new = [t for t in closed_trades(led, rule) if t["phase"] == "新"]
         if rule == "A" and new:
             p = np.array([t["pts"] for t in new])
-            acc = f"累計 {len(new)} 筆，扣 5 點每筆 {(p - 5).mean():+.1f} 點、勝率 {((p - 5) > 0).mean() * 100:.0f}%"
+            acc = f"累計 {len(new)} 筆，扣 5 點每筆 {(p - COSTS_A[0]).mean():+.1f} 點（扣 10 點 {(p - COSTS_A[1]).mean():+.1f}）、勝率 {((p - COSTS_A[0]) > 0).mean() * 100:.0f}%"
         elif new:
             acc = f"累計 {len(new)} 筆，平均每筆 {np.mean([t['net'] for t in new]):+.2f}%"
         else:
@@ -540,6 +569,8 @@ def run(now: dt.datetime | None = None, getter=None, token: str | None = None) -
     except (RuntimeError, ValueError, PermissionError) as e:
         errors.append(f"L、B 這次沒有更新：{e}")
     try:
+        if not read_csv(od / "obs_a_days.csv"):
+            notes += probe_a(tdays, now, token, getter)
         notes += run_a(tdays, now, token, getter, od)
     except (RuntimeError, ValueError, PermissionError) as e:
         errors.append(f"A 這次沒有更新：{e}")
