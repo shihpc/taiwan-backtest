@@ -17,3 +17,7 @@ paper/risk_overlay.csv
 paper/risk_overlay_summary.md
 output/long_history_study/
 output/long_history_study2/
+paper/obs_ledger.csv
+paper/obs_a_days.csv
+paper/obs_taiex.csv
+paper/obs_summary.md

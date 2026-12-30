@@ -50,3 +50,16 @@ CRON_TZ=Asia/Taipei
 - 看紙上帳的疊加：`cd ~/taiwan-backtest && git pull && python3 paper/risk_overlay.py`（預設讀 `paper/paper_ledger.csv`、從 2026-12-21 起算，結果寫 `paper/risk_overlay_summary.md` 與 `paper/risk_overlay.csv`，都在 .gitignore）。
 - 看前推帳的疊加（不用主機，repo 裡就有帳冊）：`python3 paper/risk_overlay.py --ledger walkforward/ledger.csv --start 2026-09-07 --out-dir /tmp/ro`。
 - 測試：`python3 paper/test_risk_overlay.py`（合成帳冊，不連網）。
+
+## 觀察級影子紀錄 OBS1（2026-12-30 新增，和 v3-SL 紙上執行器、CP2 影子紀錄各自獨立）
+規格：obs-shadow-spec.md（凍結，`obs_shadow.py` 跑前核對 sha256）。三條規則：站回季線轉多 L、急跌搶反彈 B（加權指數日收盤）、09:45 突破 A（小台分 K）；**只記錄、不下單、不連券商**。
+三條在歷史資料上都沒有通過下單級門檻；這裡只用放寬後的「觀察級」門檻決定要不要繼續記，通過也不構成下單依據。
+
+- 安裝：`cd ~/taiwan-backtest && git pull && bash paper/install_obs_shadow.sh`（檢查時區與 `~/.config/paper.env` → 離線測試 → 先實跑一次 → 加一行 cron：台北 23:35、一到五）。只動 crontab 裡自己的 `obs-shadow` 區段，可重跑。
+- 移除：`bash paper/install_obs_shadow.sh --uninstall`。
+- 看結果：`cat ~/taiwan-backtest/paper/obs_summary.md`；手動補跑：`~/.local/bin/obs_shadow_cron.sh`。
+- 輸出 `obs_ledger.csv`（L、B 進場與出場各一列，A 每筆一列）、`obs_a_days.csv`（A 每個交易日一列）、`obs_taiex.csv`（種子檔之後的加權指數收盤）、`obs_summary.md`，都在 .gitignore，不推公開 repo。
+- 加權指數歷史收盤在 `obs_taiex_seed.csv`（2005-01-03～2026-12-29，和 L、B 原研究同一份）；第一次執行會拿 2026-12-29 對照資料來源，對不上就不記 L、B 並結束碼 1（安裝會停在實跑那一步）。
+- 新舊分界 2026-12-31：之前進場的標「安裝前」（目前有一筆 B，12/17 進場），只列出、不列入判定。
+- 判定：A 取最早 30 筆（扣 5 點為正、扣 10 點為正、拿掉最賺一筆仍為正、勝率 ≥50%；只算到 2029-12-31）；L、B 各取最早 5 筆（為正、拿掉最賺一筆仍為正、高於同持有天數任意進場；L 到 2032-12-31、B 到 2036-12-31）。
+- 測試：`python3 paper/test_obs_shadow.py`（假 FinMind，不連網）；安裝腳本 `bash paper/test_install_obs_shadow.sh`（假 crontab、暫存 HOME）。
